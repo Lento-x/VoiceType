@@ -70,6 +70,8 @@ import com.voicetype.android.data.DefaultPrompts
 import com.voicetype.android.data.ProviderType
 import com.voicetype.android.data.SettingsRepository
 import com.voicetype.android.data.TranscribeMode
+import com.voicetype.android.data.TranscriptRecord
+import com.voicetype.android.data.TranscriptionHistory
 import com.voicetype.android.data.VoiceTypeConfig
 import com.voicetype.android.service.VoiceRecordingService
 import com.voicetype.android.service.VoiceTypeAccessibilityService
@@ -109,6 +111,7 @@ fun VoiceTypeRootScreen(repo: SettingsRepository) {
     val serviceConnected by VoiceTypeAccessibilityService.isConnected.collectAsState()
     val lastStatusNote by VoiceTypeEngine.lastStatusNote.collectAsState()
     val diagLogs by AppDiagnostics.logs.collectAsState()
+    val historyRecords by TranscriptionHistory.records.collectAsState()
     var permStatus by remember { mutableStateOf(PermissionHelper.inspect(context)) }
     var activeTab by remember { mutableIntStateOf(0) }
     var detectedFreezeRecovery by remember { mutableStateOf(false) }
@@ -237,6 +240,15 @@ fun VoiceTypeRootScreen(repo: SettingsRepository) {
                     config = config,
                     lastStatusNote = lastStatusNote,
                     diagLogs = diagLogs,
+                    historyRecords = historyRecords,
+                    onCopyHistory = { text ->
+                        try {
+                            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("VoiceType", text))
+                            scope.launch { snackbarHostState.showSnackbar("已复制到剪贴板，可直接粘贴") }
+                        } catch (_: Throwable) {
+                        }
+                    },
                     detectedFreezeRecovery = detectedFreezeRecovery,
                     onToggleMasterService = { enabled ->
                         VoiceTypeEngine.setMasterEnabled(context, enabled)
@@ -375,6 +387,8 @@ private fun PermissionsAndSandboxTab(
     config: VoiceTypeConfig,
     lastStatusNote: String,
     diagLogs: List<String>,
+    historyRecords: List<TranscriptRecord>,
+    onCopyHistory: (String) -> Unit,
     detectedFreezeRecovery: Boolean,
     onToggleMasterService: (Boolean) -> Unit,
     onRequestMic: () -> Unit,
@@ -899,6 +913,83 @@ private fun PermissionsAndSandboxTab(
                     fontSize = 11.sp,
                     color = TextMuted,
                 )
+            }
+        }
+
+        // 最近转写防丢失备份记录（每说一段都自动本地留档，一键复制随时找回）
+        var showHistory by remember { mutableStateOf(false) }
+        Surface(
+            color = CardSurface,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, HairlineBorder),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showHistory = !showHistory },
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "最近转写备份（${historyRecords.size} 条 · 防丢失随时复制）",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary,
+                    )
+                    Text(
+                        text = if (showHistory) "收起" else "展开",
+                        fontSize = 12.sp,
+                        color = TextMuted,
+                    )
+                }
+                if (showHistory) {
+                    Spacer(Modifier.height(8.dp))
+                    if (historyRecords.isEmpty()) {
+                        Text("还没有转写记录，每次语音转写完会自动备份在这里", fontSize = 11.sp, color = TextMuted)
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            historyRecords.take(15).forEach { rec ->
+                                Surface(
+                                    color = SoftSurface,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(rec.timeLabel, fontSize = 11.sp, color = TextMuted)
+                                            TextButton(
+                                                onClick = { onCopyHistory(rec.text) },
+                                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            ) {
+                                                Text("复制这段", fontSize = 12.sp, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
+                                        Text(
+                                            text = rec.text,
+                                            fontSize = 12.sp,
+                                            color = TextSecondary,
+                                            lineHeight = 18.sp,
+                                        )
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                TextButton(onClick = { TranscriptionHistory.clear() }) {
+                                    Text("清空备份", fontSize = 11.sp, color = TextMuted)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

@@ -20,6 +20,7 @@ import androidx.core.content.ContextCompat
 import com.voicetype.android.MainActivity
 import com.voicetype.android.audio.WavAudioRecorder
 import com.voicetype.android.data.SettingsRepository
+import com.voicetype.android.data.TranscriptionHistory
 import com.voicetype.android.data.VoiceTypeConfig
 import com.voicetype.android.transcriber.TranscriberFactory
 import com.voicetype.android.transcriber.TranscriptionException
@@ -99,6 +100,7 @@ object VoiceTypeEngine {
             val ctx = context.applicationContext
             appCtx = ctx
             AppDiagnostics.init(ctx)
+            TranscriptionHistory.init(ctx)
             com.voicetype.android.util.AccessibilityAutoHealer.registerRealtimeGuard(ctx)
             val repo = SettingsRepository.getInstance(ctx)
             settingsRepo = repo
@@ -480,6 +482,9 @@ object VoiceTypeEngine {
                     }
                     return@launch
                 }
+
+                // 先落盘保存到本地防丢失历史记录，再纯光标插入目标框（绝不丢稿）
+                TranscriptionHistory.record(ctx, text)
 
                 val insertMethod = VoiceTypeAccessibilityService.injectTextIfPossible(text)
                 if (cfg.contextEnabled && snapshot?.blockedByPrivacy != true) {

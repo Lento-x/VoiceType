@@ -826,88 +826,82 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         savedEditNode = null
     }
 
+    /**
+     * 纯光标处无损插入（彻底禁用会覆盖整篇文档的 ACTION_SET_TEXT！）：
+     * - 只使用 ACTION_PASTE 在当前光标处纯追加/插入文字，绝不读取、绝不替换原文档中的任何既有段落、空行或 Markdown 格式；
+     * - 仅在焦点意外丢失时轻柔恢复焦点（且防止 selectAllOnFocus 误全选覆盖）；
+     * - 粘贴完成后 0.8s 自动还原你原本剪贴板里的内容（若期间你自己复制了新内容则不覆盖）。
+     */
     private suspend fun insertTextDirectlyInternal(textToInsert: String): String? {
         val (target, _) = findBestTargetEditableNode()
         if (target == null || !isNodeEditableCandidate(target)) return null
 
-        val isFocused = try {
+        val wasAlreadyFocused = try {
             target.isFocused
         } catch (_: Throwable) {
             false
         }
-        if (!isFocused) {
-            val focused = try {
+        if (!wasAlreadyFocused) {
+            try {
                 target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             } catch (_: Throwable) {
-                false
-            }
-            if (!focused) {
-                try {
-                    target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                } catch (_: Throwable) {
-                }
             }
             delay(75L)
             try {
                 target.refresh()
             } catch (_: Throwable) {
             }
+            // 防护：若恢复焦点时某些编辑器触发了“自动全选(selectAllOnFocus)”，先把光标收拢到末尾，绝不覆盖全文！
+            try {
+                val selStart = target.textSelectionStart
+                val selEnd = target.textSelectionEnd
+                if (selStart >= 0 && selEnd > selStart) {
+                    val collapseArgs = Bundle().apply {
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, selEnd)
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, selEnd)
+                    }
+                    target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, collapseArgs)
+                    delay(30L)
+                }
+            } catch (_: Throwable) {
+            }
         }
 
-        try {
-            val existing = ScreenContextExtractor.readNodeDraftText(target)
-            val selStart = target.textSelectionStart
-            val selEnd = target.textSelectionEnd
-            val newText: String
-            val newCursor: Int
-
-            if (selStart in 0..existing.length && selEnd in selStart..existing.length) {
-                newText = existing.substring(0, selStart) + textToInsert + existing.substring(selEnd)
-                newCursor = selStart + textToInsert.length
-            } else {
-                newText = existing + textToInsert
-                newCursor = newText.length
-            }
-
-            val setArgs = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText)
-            }
-            if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)) {
-                val selArgs = Bundle().apply {
-                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, newCursor)
-                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, newCursor)
-                }
-                try {
-                    target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
-                } catch (_: Throwable) {
-                }
-                return "直接写入"
-            }
-        } catch (t: Throwable) {
-            AppDiagnostics.logError("ACTION_SET_TEXT", t)
-        }
-
+        // 严格只做「光标处纯插入（ACTION_PASTE）」，绝对禁止调用 ACTION_SET_TEXT 全文替换！
         return try {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val prevClip = cm.primaryClip
+            val prevClip = try {
+                cm.primaryClip
+            } catch (_: Throwable) {
+                null
+            }
             cm.setPrimaryClip(ClipData.newPlainText("VoiceType", textToInsert))
-            delay(60L)
-            val pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            delay(75L)
+            val pasted = try {
+                target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            } catch (t: Throwable) {
+                AppDiagnostics.logError("ACTION_PASTE", t)
+                false
+            }
             if (pasted) {
                 if (prevClip != null) {
                     mainHandler.postDelayed({
                         try {
-                            cm.setPrimaryClip(prevClip)
+                            val currentText = cm.primaryClip?.getItemAt(0)?.text?.toString()
+                            if (currentText == textToInsert) {
+                                cm.setPrimaryClip(prevClip)
+                            }
                         } catch (_: Throwable) {
                         }
-                    }, 600L)
+                    }, 800L)
                 }
-                "自动粘贴"
+                "光标处纯插入"
             } else {
+                // 若目标控件不支持 ACTION_PASTE，保留新文字在剪贴板中由用户安全粘贴，绝不冒险调用 ACTION_SET_TEXT！
                 null
             }
         } catch (t: Throwable) {
-            AppDiagnostics.logError("ACTION_PASTE", t)
+            AppDiagnostics.logError("ACTION_PASTE_OUTER", t)
             null
         }
     }
