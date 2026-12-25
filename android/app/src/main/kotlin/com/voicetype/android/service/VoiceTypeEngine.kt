@@ -66,6 +66,9 @@ object VoiceTypeEngine {
     private var hideDebounceRunnable: Runnable? = null
     private var watchdogRunning = false
 
+    @Volatile
+    private var isTranscribing: Boolean = false
+
     private val _lastStatusNote = MutableStateFlow("")
     val lastStatusNote: StateFlow<String> = _lastStatusNote.asStateFlow()
 
@@ -181,7 +184,8 @@ object VoiceTypeEngine {
         if (!cfg.masterEnabled) return
 
         val st = ov.currentState
-        if (st == CapsuleState.RECORDING || st == CapsuleState.TRANSCRIBING) {
+        // 同时检查 recorder.isRecording 与 isTranscribing，彻底封死异步状态竞态
+        if (recorder.isRecording || isTranscribing || st == CapsuleState.RECORDING || st == CapsuleState.TRANSCRIBING) {
             if (anchorBounds != null && !anchorBounds.isEmpty) lastAnchorBounds = Rect(anchorBounds)
             if (imeBounds != null && !imeBounds.isEmpty) lastImeBounds = Rect(imeBounds)
             return
@@ -231,8 +235,12 @@ object VoiceTypeEngine {
         val cfg = settingsRepo?.current
         if (cfg?.keepFloatingAlwaysVisible == true) return
         val st = overlay?.currentState ?: return
-        if (st == CapsuleState.RECORDING || st == CapsuleState.TRANSCRIBING) return
+        if (recorder.isRecording || isTranscribing || st == CapsuleState.RECORDING || st == CapsuleState.TRANSCRIBING) return
         hideOverlayImmediate(reason)
+    }
+
+    fun onScreenConfigChanged() {
+        overlay?.onScreenMetricsChanged()
     }
 
     fun summonManually(): Boolean {
@@ -304,17 +312,25 @@ object VoiceTypeEngine {
         val ov = overlay ?: return
         val cfg = settingsRepo?.current ?: return
         try {
-            if (recorder.isRecording) return
+            if (isTranscribing) return
+            // 自愈兜底：若底层录音标志意外处于活跃态但界面不在录音态，先安全取消残留会话再重新启动，绝不死锁
+            if (recorder.isRecording) {
+                if (ov.currentState == CapsuleState.RECORDING) return
+                AppDiagnostics.log("检测到残留录音状态，已自动重置后重新开始录音")
+                recorder.cancel()
+            }
 
             val hasMic = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
             if (!hasMic) {
-                Toast.makeText(ctx, "尚未授予麦克风权限，正在打开设置页", Toast.LENGTH_LONG).show()
+                ov.showError("需开麦克风权限", canRetry = false) { shouldStayIdleAfterAction(cfg) }
+                Toast.makeText(ctx, "尚未授予麦克风权限，请打开 VoiceType 开启", Toast.LENGTH_LONG).show()
                 openMainApp(ctx)
                 return
             }
 
             if (!cfg.hasApiKey()) {
+                ov.showError("请先填 API Key", canRetry = false) { shouldStayIdleAfterAction(cfg) }
                 Toast.makeText(ctx, "尚未填写 ${cfg.provider.displayName} 的 API Key，请先配置", Toast.LENGTH_LONG).show()
                 openMainApp(ctx)
                 return
@@ -331,6 +347,7 @@ object VoiceTypeEngine {
             VoiceRecordingService.updateNotificationIfRunning(ctx, "正在聆听，点击悬浮条“■ 结束”完成输入")
 
             val hasContext = ctxText.isNotBlank()
+            // 先同步切换到 RECORDING 状态（杜绝并发事件覆盖回 IDLE），再启动底层麦克风采集
             ov.showRecording(hasContext = hasContext)
             AppDiagnostics.log("开始录音 (pkg=${snapshot.packageName.ifBlank { activePackageName }}, ctx=${ctxText.length}字)")
 
@@ -338,8 +355,15 @@ object VoiceTypeEngine {
                 onLevel = { level -> ov.updateAudioLevel(level) },
                 onDurationTick = { elapsed -> ov.updateRecordingProgress(elapsed, hasContext) },
                 onMaxDurationReached = { mainHandler.post { stopAndTranscribe() } },
+                onCaptureInterrupted = {
+                    mainHandler.post {
+                        VoiceRecordingService.updateNotificationIfRunning(ctx)
+                        ov.showError("麦克风被中断", canRetry = false) { shouldStayIdleAfterAction(cfg) }
+                    }
+                },
             )
         } catch (t: Throwable) {
+            recorder.cancel()
             VoiceRecordingService.updateNotificationIfRunning(ctx)
             AppDiagnostics.logError("startVoiceCapture", t)
             ov.showError("麦克风启动失败", canRetry = false) { shouldStayIdleAfterAction(cfg) }
@@ -351,7 +375,12 @@ object VoiceTypeEngine {
         val ov = overlay ?: return
         val cfg = settingsRepo?.current ?: return
         try {
-            if (!recorder.isRecording) return
+            if (!recorder.isRecording) {
+                if (ov.currentState == CapsuleState.RECORDING) {
+                    ov.showIdleNear(lastAnchorBounds, lastImeBounds, forceFromActive = true)
+                }
+                return
+            }
             vibrateClick(cfg.hapticFeedback)
 
             val outFile = lastRecordingFile(ctx)
@@ -360,7 +389,7 @@ object VoiceTypeEngine {
             if (!res.saved || res.file == null) {
                 if (res.reason == "too_short") {
                     if (shouldStayIdleAfterAction(cfg)) {
-                        ov.showIdleNear(lastAnchorBounds, lastImeBounds)
+                        ov.showIdleNear(lastAnchorBounds, lastImeBounds, forceFromActive = true)
                         ensureIdleWatchdogStarted()
                     } else {
                         hideOverlayImmediate("录音过短且已离开输入框")
@@ -387,7 +416,7 @@ object VoiceTypeEngine {
             VoiceRecordingService.updateNotificationIfRunning(ctx)
             vibrateClick(cfg.hapticFeedback)
             if (shouldStayIdleAfterAction(cfg)) {
-                ov.showIdleNear(lastAnchorBounds, lastImeBounds)
+                ov.showIdleNear(lastAnchorBounds, lastImeBounds, forceFromActive = true)
                 ensureIdleWatchdogStarted()
             } else {
                 hideOverlayImmediate("取消录音且已不在输入框")
@@ -421,6 +450,7 @@ object VoiceTypeEngine {
     ) {
         val ov = overlay ?: return
         val cfg = settingsRepo?.current ?: return
+        isTranscribing = true
         ov.showTranscribing(hasContext = contextText.isNotBlank())
 
         scope.launch {
@@ -441,8 +471,9 @@ object VoiceTypeEngine {
                 }
 
                 if (text.isBlank()) {
+                    isTranscribing = false
                     if (shouldStayIdleAfterAction(cfg)) {
-                        ov.showIdleNear(lastAnchorBounds, lastImeBounds)
+                        ov.showIdleNear(lastAnchorBounds, lastImeBounds, forceFromActive = true)
                         ensureIdleWatchdogStarted()
                     } else {
                         hideOverlayImmediate("空白语音收起")
@@ -456,6 +487,7 @@ object VoiceTypeEngine {
                     sessionMemory.record(pkg, text)
                 }
 
+                isTranscribing = false
                 if (insertMethod != null) {
                     val msg = "已直接填入输入框（$insertMethod，${text.length} 字）"
                     _lastStatusNote.value = msg
@@ -477,6 +509,7 @@ object VoiceTypeEngine {
                     }
                 }
             } catch (e: TranscriptionException) {
+                isTranscribing = false
                 Log.e(TAG, "转写失败: ${e.message}", e)
                 _lastStatusNote.value = "转写失败：${e.message}"
                 AppDiagnostics.logError("transcribe", e)
@@ -487,6 +520,7 @@ object VoiceTypeEngine {
                     stay
                 }
             } catch (t: Throwable) {
+                isTranscribing = false
                 Log.e(TAG, "转写异常", t)
                 _lastStatusNote.value = "处理异常：${t.message}"
                 AppDiagnostics.logError("transcribeThrowable", t)
@@ -495,6 +529,8 @@ object VoiceTypeEngine {
                     if (stay) ensureIdleWatchdogStarted()
                     stay
                 }
+            } finally {
+                isTranscribing = false
             }
         }
     }

@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -156,21 +157,16 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         super.onTaskRemoved(rootIntent)
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        VoiceTypeEngine.onScreenConfigChanged()
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         try {
             val eventPkg = event.packageName?.toString().orEmpty()
             if (eventPkg == "com.android.systemui") return
-
-            // 若事件直接来自系统桌面 Launcher，立即通知引擎收起悬浮球
-            if (eventPkg.isNotBlank() && launcherPackages.contains(eventPkg) &&
-                (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-                    event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED)
-            ) {
-                resetFocusTracking()
-                VoiceTypeEngine.onExitInputImmediate("切换到系统桌面 ($eventPkg)")
-                return
-            }
 
             val eventSource = try {
                 event.source
@@ -178,6 +174,8 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
                 null
             }
 
+            // 注意：在平板小窗模式（Freeform）下，桌面 Launcher 仍在底层，不能只凭单条事件包名就判为桌面，
+            // 统一交由 evaluateActiveInput 结合多窗口焦点/层级来精准裁决。
             val evaluation = evaluateActiveInput(
                 eventSource = eventSource,
                 eventType = event.eventType,
@@ -262,8 +260,15 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         val minImeHeightPx = (110f * density).toInt()
 
         var imeBounds: Rect? = null
-        val appRoots = mutableListOf<AccessibilityNodeInfo>()
-        var topAppPackage = ""
+        data class AppWinEntry(
+            val root: AccessibilityNodeInfo,
+            val pkg: String,
+            val focused: Boolean,
+            val active: Boolean,
+            val layer: Int,
+            val isLauncher: Boolean,
+        )
+        val appEntries = mutableListOf<AppWinEntry>()
 
         val allWindows = try {
             windows ?: emptyList()
@@ -295,13 +300,45 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
                         null
                     } ?: continue
                     val pkg = root.packageName?.toString().orEmpty()
-                    if (topAppPackage.isBlank() && pkg.isNotBlank()) {
-                        topAppPackage = pkg
+                    val focused = try {
+                        win.isFocused
+                    } catch (_: Throwable) {
+                        false
                     }
-                    appRoots.add(root)
+                    val active = try {
+                        win.isActive
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    val layer = try {
+                        win.layer
+                    } catch (_: Throwable) {
+                        0
+                    }
+                    appEntries.add(
+                        AppWinEntry(
+                            root = root,
+                            pkg = pkg,
+                            focused = focused,
+                            active = active,
+                            layer = layer,
+                            isLauncher = pkg.isNotBlank() && launcherPackages.contains(pkg),
+                        )
+                    )
                 }
             }
         }
+
+        // 平板分屏 / 自由小窗兼容：按 聚焦 > 活跃 > 非桌面 > 图层高度 排序，确保始终先命中当前交互的小窗/分屏
+        appEntries.sortWith(
+            compareByDescending<AppWinEntry> { it.focused }
+                .thenByDescending { it.active }
+                .thenByDescending { !it.isLauncher }
+                .thenByDescending { it.layer }
+        )
+
+        val appRoots = appEntries.map { it.root }.toMutableList()
+        var topAppPackage = appEntries.firstOrNull()?.pkg.orEmpty()
 
         if (appRoots.isEmpty()) {
             val fallbackRoot = try {
@@ -315,8 +352,14 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 1. 若顶层应用是系统桌面 Launcher 且键盘未打开，立即判定为桌面，严禁显示悬浮球
-        if (topAppPackage.isNotBlank() && launcherPackages.contains(topAppPackage) && imeBounds == null) {
+        // 1. 仅当最前聚焦的活跃窗口就是桌面 Launcher（且没有正在交互的非桌面小窗）时，才判定为系统桌面
+        val topEntry = appEntries.firstOrNull()
+        val isTrulyOnDesktop = if (topEntry != null) {
+            topEntry.isLauncher && (topEntry.focused || topEntry.active || appEntries.all { it.isLauncher })
+        } else {
+            topAppPackage.isNotBlank() && launcherPackages.contains(topAppPackage)
+        }
+        if (isTrulyOnDesktop && imeBounds == null) {
             return InputEvaluation(
                 isActive = false,
                 activePackage = topAppPackage,
@@ -668,6 +711,27 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
                     false
                 }
             }
+            .sortedWith(
+                compareByDescending<AccessibilityWindowInfo> {
+                    try {
+                        it.isFocused
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }.thenByDescending {
+                    try {
+                        it.isActive
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }.thenByDescending {
+                    try {
+                        it.layer
+                    } catch (_: Throwable) {
+                        0
+                    }
+                }
+            )
             .mapNotNull {
                 try {
                     it.root

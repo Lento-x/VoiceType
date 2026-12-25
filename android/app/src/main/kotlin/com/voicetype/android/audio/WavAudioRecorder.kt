@@ -46,6 +46,7 @@ class WavAudioRecorder(
         onLevel: (Float) -> Unit,
         onDurationTick: (Long) -> Unit,
         onMaxDurationReached: () -> Unit,
+        onCaptureInterrupted: (() -> Unit)? = null,
     ): Boolean {
         if (!isRecordingFlag.compareAndSet(false, true)) {
             return false
@@ -104,10 +105,14 @@ class WavAudioRecorder(
             val chunk = ShortArray(sampleRate / 25) // 40ms 块 -> ~25fps 流畅波形
             val byteBuf = ByteArray(chunk.size * 2)
             var lastTickMs = 0L
+            var unexpectedBreak = false
             try {
                 while (isRecordingFlag.get()) {
                     val readCount = recorder.read(chunk, 0, chunk.size)
-                    if (readCount < 0) break
+                    if (readCount < 0) {
+                        unexpectedBreak = isRecordingFlag.get()
+                        break
+                    }
                     if (readCount > 0) {
                         var sumSq = 0.0
                         for (i in 0 until readCount) {
@@ -136,6 +141,22 @@ class WavAudioRecorder(
                     }
                 }
             } catch (_: Throwable) {
+                unexpectedBreak = isRecordingFlag.get()
+            } finally {
+                if (unexpectedBreak && isRecordingFlag.compareAndSet(true, false)) {
+                    try {
+                        recorder.stop()
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        recorder.release()
+                    } catch (_: Throwable) {
+                    }
+                    if (audioRecord === recorder) {
+                        audioRecord = null
+                    }
+                    onCaptureInterrupted?.invoke()
+                }
             }
         }, "VoiceTypeAudioCapture").apply {
             isDaemon = true

@@ -10,6 +10,7 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -196,7 +197,10 @@ class FloatingOverlayManager(
     private val onEdgeHandleTapped: () -> Unit,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val density = appContext.resources.displayMetrics.density
+    private val density: Float
+        get() = appContext.resources.displayMetrics.density
+    private val isTablet: Boolean
+        get() = appContext.resources.configuration.smallestScreenWidthDp >= 600
     private val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
 
     private var capsuleView: LinearLayout? = null
@@ -215,11 +219,57 @@ class FloatingOverlayManager(
     private var edgeHandleParams: WindowManager.LayoutParams? = null
     private var edgeActiveWm: WindowManager? = null
 
+    @Volatile
     private var state: CapsuleState = CapsuleState.HIDDEN
     private var userDraggedPosition: Pair<Int, Int>? = null
+    private var lastDraggedOrientation: Int = appContext.resources.configuration.orientation
     private var lastAnchorRect: Rect? = null
     private var lastImeRect: Rect? = null
     private var autoHideRunnable: Runnable? = null
+
+    private inline fun runOnMainImmediate(crossinline block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post { block() }
+        }
+    }
+
+    /** 获取当前真实屏幕宽高（兼容平板横竖屏旋转、分屏与小窗模式，避免旧版 displayMetrics 过期）。 */
+    private fun liveScreenSize(): Pair<Int, Int> {
+        val wm = capsuleActiveWm ?: (appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val b = wm.currentWindowMetrics.bounds
+                if (b.width() > 0 && b.height() > 0) b.width() to b.height()
+                else appContext.resources.displayMetrics.let { it.widthPixels to it.heightPixels }
+            } catch (_: Throwable) {
+                appContext.resources.displayMetrics.let { it.widthPixels to it.heightPixels }
+            }
+        } else {
+            appContext.resources.displayMetrics.let { it.widthPixels to it.heightPixels }
+        }
+    }
+
+    /** 区分底部全宽停靠键盘 vs 平板常见的浮动小键盘（悬浮键盘不应强行把语音球顶到屏幕顶部）。 */
+    private fun isDockedBottomIme(ime: Rect?, screenW: Int, screenH: Int): Boolean {
+        if (ime == null || ime.isEmpty) return false
+        return ime.bottom >= screenH - dp(90f) && ime.width() >= (screenW * 0.60f).toInt()
+    }
+
+    /** 平板旋转横竖屏或分屏尺寸变化时自动重置旧方向拖拽坐标并重新校正边界。 */
+    fun onScreenMetricsChanged() {
+        mainHandler.post {
+            val curOri = appContext.resources.configuration.orientation
+            if (curOri != lastDraggedOrientation) {
+                userDraggedPosition = null
+                lastDraggedOrientation = curOri
+            }
+            if (state != CapsuleState.HIDDEN) {
+                keepInsideScreenBounds()
+            }
+        }
+    }
 
     private val animTick = object : Runnable {
         override fun run() {
@@ -424,15 +474,17 @@ class FloatingOverlayManager(
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - downRawX).toInt()
                     val dy = (event.rawY - downRawY).toInt()
-                    if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                    val dragSlop = max(touchSlop, dp(10f))
+                    if (!dragging && (abs(dx) > dragSlop || abs(dy) > dragSlop)) {
                         dragging = true
                         mainHandler.removeCallbacks(longPressRunnable)
                     }
                     if (dragging && !longPressed) {
-                        val metrics = appContext.resources.displayMetrics
-                        lp.x = (startX + dx).coerceIn(dp(8f), max(dp(8f), metrics.widthPixels - root.width - dp(8f)))
-                        lp.y = (startY + dy).coerceIn(dp(44f), max(dp(44f), metrics.heightPixels - root.height - dp(24f)))
+                        val (screenW, screenH) = liveScreenSize()
+                        lp.x = (startX + dx).coerceIn(dp(8f), max(dp(8f), screenW - root.width - dp(8f)))
+                        lp.y = (startY + dy).coerceIn(dp(44f), max(dp(44f), screenH - root.height - dp(24f)))
                         userDraggedPosition = lp.x to lp.y
+                        lastDraggedOrientation = appContext.resources.configuration.orientation
                         safeUpdateView(root, lp)
                     }
                     true
@@ -457,9 +509,9 @@ class FloatingOverlayManager(
             }
         }
 
-        val metrics = appContext.resources.displayMetrics
-        val defaultX = max(dp(12f), metrics.widthPixels - dp(72f))
-        val defaultY = (metrics.heightPixels * 0.45f).toInt()
+        val (screenW, screenH) = liveScreenSize()
+        val defaultX = max(dp(12f), screenW - dp(if (isTablet) 82f else 72f))
+        val defaultY = (screenH * 0.45f).toInt()
         val params = createOverlayParams(windowType, defaultX, defaultY)
 
         capsuleView = root
@@ -474,24 +526,35 @@ class FloatingOverlayManager(
     private fun applyCompactCircleStyle(isCircle: Boolean) {
         val root = capsuleView ?: return
         val ind = indicatorView ?: return
+        val tablet = isTablet
         if (isCircle) {
-            root.minimumWidth = dp(52f)
-            root.minimumHeight = dp(52f)
-            root.setPadding(dp(12f), dp(12f), dp(12f), dp(12f))
-            capsuleBg?.cornerRadius = 26f * density
-            ind.layoutParams = LinearLayout.LayoutParams(dp(28f), dp(28f))
+            val sz = if (tablet) 58f else 52f
+            val pad = if (tablet) 13f else 12f
+            val iconSz = if (tablet) 32f else 28f
+            root.minimumWidth = dp(sz)
+            root.minimumHeight = dp(sz)
+            root.setPadding(dp(pad), dp(pad), dp(pad), dp(pad))
+            capsuleBg?.cornerRadius = (sz / 2f) * density
+            ind.layoutParams = LinearLayout.LayoutParams(dp(iconSz), dp(iconSz))
         } else {
-            root.minimumWidth = dp(54f)
-            root.minimumHeight = dp(50f)
-            root.setPadding(dp(15f), dp(7f), dp(12f), dp(7f))
-            capsuleBg?.cornerRadius = 26f * density
-            ind.layoutParams = LinearLayout.LayoutParams(dp(24f), dp(24f))
+            val h = if (tablet) 56f else 50f
+            root.minimumWidth = dp(if (tablet) 62f else 54f)
+            root.minimumHeight = dp(h)
+            root.setPadding(dp(if (tablet) 18f else 15f), dp(8f), dp(if (tablet) 14f else 12f), dp(8f))
+            capsuleBg?.cornerRadius = (h / 2f) * density
+            ind.layoutParams = LinearLayout.LayoutParams(dp(if (tablet) 26f else 24f), dp(if (tablet) 26f else 24f))
         }
     }
 
-    fun showIdleNear(anchorRect: Rect?, imeRect: Rect? = null) {
-        mainHandler.post {
-            val (hostCtx, winType) = resolveHostWindow() ?: return@post
+    fun showIdleNear(anchorRect: Rect?, imeRect: Rect? = null, forceFromActive: Boolean = false) {
+        runOnMainImmediate {
+            // 绝对防御：录音或转写期间，任何来自无障碍事件的 showIdleNear 都严禁把胶囊覆盖回待命圆球！
+            if (!forceFromActive && (state == CapsuleState.RECORDING || state == CapsuleState.TRANSCRIBING)) {
+                if (anchorRect != null && !anchorRect.isEmpty) lastAnchorRect = Rect(anchorRect)
+                if (imeRect != null && !imeRect.isEmpty) lastImeRect = Rect(imeRect)
+                return@runOnMainImmediate
+            }
+            val (hostCtx, winType) = resolveHostWindow() ?: return@runOnMainImmediate
             cancelAutoHide()
             if (anchorRect != null && !anchorRect.isEmpty) {
                 lastAnchorRect = Rect(anchorRect)
@@ -519,8 +582,8 @@ class FloatingOverlayManager(
     }
 
     fun showRecording(hasContext: Boolean = false) {
-        mainHandler.post {
-            val (hostCtx, winType) = resolveHostWindow() ?: return@post
+        runOnMainImmediate {
+            val (hostCtx, winType) = resolveHostWindow() ?: return@runOnMainImmediate
             cancelAutoHide()
             ensureCapsuleCreated(hostCtx, winType)
             state = CapsuleState.RECORDING
@@ -545,8 +608,8 @@ class FloatingOverlayManager(
     }
 
     fun updateRecordingProgress(elapsedMs: Long, hasContext: Boolean) {
-        mainHandler.post {
-            if (state != CapsuleState.RECORDING) return@post
+        runOnMainImmediate {
+            if (state != CapsuleState.RECORDING) return@runOnMainImmediate
             val totalSec = (elapsedMs / 1000L).toInt().coerceAtLeast(0)
             val mm = totalSec / 60
             val ss = totalSec % 60
@@ -560,8 +623,8 @@ class FloatingOverlayManager(
     }
 
     fun showTranscribing(hasContext: Boolean) {
-        mainHandler.post {
-            val (hostCtx, winType) = resolveHostWindow() ?: return@post
+        runOnMainImmediate {
+            val (hostCtx, winType) = resolveHostWindow() ?: return@runOnMainImmediate
             cancelAutoHide()
             ensureCapsuleCreated(hostCtx, winType)
             state = CapsuleState.TRANSCRIBING
@@ -583,8 +646,8 @@ class FloatingOverlayManager(
     }
 
     fun showSuccess(message: String = "已输入", shouldStayIdleCheck: () -> Boolean) {
-        mainHandler.post {
-            val (hostCtx, winType) = resolveHostWindow() ?: return@post
+        runOnMainImmediate {
+            val (hostCtx, winType) = resolveHostWindow() ?: return@runOnMainImmediate
             cancelAutoHide()
             ensureCapsuleCreated(hostCtx, winType)
             state = CapsuleState.SUCCESS
@@ -602,18 +665,20 @@ class FloatingOverlayManager(
             attachCapsuleIfNeeded(hostCtx, animatePopIn = false)
             keepInsideScreenBounds()
             scheduleAutoHide(900L) {
-                if (shouldStayIdleCheck()) {
-                    showIdleNear(lastAnchorRect, lastImeRect)
-                } else {
-                    hide()
+                if (state == CapsuleState.SUCCESS) {
+                    if (shouldStayIdleCheck()) {
+                        showIdleNear(lastAnchorRect, lastImeRect, forceFromActive = true)
+                    } else {
+                        hide()
+                    }
                 }
             }
         }
     }
 
     fun showError(shortMessage: String = "转写失败", canRetry: Boolean = true, shouldStayIdleCheck: () -> Boolean) {
-        mainHandler.post {
-            val (hostCtx, winType) = resolveHostWindow() ?: return@post
+        runOnMainImmediate {
+            val (hostCtx, winType) = resolveHostWindow() ?: return@runOnMainImmediate
             cancelAutoHide()
             ensureCapsuleCreated(hostCtx, winType)
             state = CapsuleState.ERROR
@@ -636,7 +701,7 @@ class FloatingOverlayManager(
             scheduleAutoHide(5000L) {
                 if (state == CapsuleState.ERROR) {
                     if (shouldStayIdleCheck()) {
-                        showIdleNear(lastAnchorRect, lastImeRect)
+                        showIdleNear(lastAnchorRect, lastImeRect, forceFromActive = true)
                     } else {
                         hide()
                     }
@@ -646,7 +711,7 @@ class FloatingOverlayManager(
     }
 
     fun hide() {
-        mainHandler.post {
+        runOnMainImmediate {
             cancelAutoHide()
             state = CapsuleState.HIDDEN
             lastImeRect = null
@@ -736,35 +801,61 @@ class FloatingOverlayManager(
 
     private fun positionSmart(anchor: Rect?, ime: Rect?, estWidthDp: Float, estHeightDp: Float) {
         val lp = capsuleParams ?: return
-        val metrics = appContext.resources.displayMetrics
-        val estW = dp(estWidthDp)
-        val estH = dp(estHeightDp)
+        val (screenW, screenH) = liveScreenSize()
+        val scaleBoost = if (isTablet) 6f else 0f
+        val estW = dp(estWidthDp + scaleBoost)
+        val estH = dp(estHeightDp + scaleBoost)
         val minY = dp(56f)
-        val imeLimitY = if (ime != null && ime.top > minY + estH + dp(20f)) {
+        val dockedIme = isDockedBottomIme(ime, screenW, screenH)
+        val imeLimitY = if (dockedIme && ime != null && ime.top > minY + estH + dp(20f)) {
             ime.top - estH - dp(14f)
         } else {
-            metrics.heightPixels - estH - dp(40f)
+            screenH - estH - dp(40f)
+        }
+
+        val curOri = appContext.resources.configuration.orientation
+        if (curOri != lastDraggedOrientation) {
+            userDraggedPosition = null
+            lastDraggedOrientation = curOri
         }
 
         val dragged = userDraggedPosition
         if (dragged != null) {
-            lp.x = dragged.first.coerceIn(dp(10f), max(dp(10f), metrics.widthPixels - estW - dp(10f)))
+            lp.x = dragged.first.coerceIn(dp(10f), max(dp(10f), screenW - estW - dp(10f)))
             lp.y = dragged.second.coerceIn(minY, max(minY, imeLimitY))
             return
         }
 
         if (anchor != null && !anchor.isEmpty) {
-            val targetX = (anchor.right - estW).coerceIn(dp(14f), max(dp(14f), metrics.widthPixels - estW - dp(14f)))
+            val targetX = (anchor.right - estW).coerceIn(dp(14f), max(dp(14f), screenW - estW - dp(14f)))
             val aboveAnchor = anchor.top - estH - dp(12f)
             val candidateY = if (aboveAnchor >= minY) aboveAnchor else (anchor.bottom + dp(12f))
             lp.x = targetX
             lp.y = candidateY.coerceIn(minY, max(minY, imeLimitY))
+            // 若平板启用了浮动小键盘且恰好与悬浮球重叠，优先挪到浮动小键盘上方或左侧避让
+            if (!dockedIme && ime != null && !ime.isEmpty) {
+                val ballRect = Rect(lp.x, lp.y, lp.x + estW, lp.y + estH)
+                if (Rect.intersects(ballRect, ime)) {
+                    val aboveFloatIme = ime.top - estH - dp(12f)
+                    if (aboveFloatIme >= minY) {
+                        lp.y = aboveFloatIme
+                    }
+                }
+            }
         } else if (ime != null && !ime.isEmpty) {
-            lp.x = max(dp(14f), metrics.widthPixels - estW - dp(16f))
-            lp.y = max(minY, imeLimitY)
+            lp.x = if (dockedIme) {
+                max(dp(14f), screenW - estW - dp(16f))
+            } else {
+                (ime.right - estW).coerceIn(dp(14f), max(dp(14f), screenW - estW - dp(14f)))
+            }
+            lp.y = if (dockedIme) {
+                max(minY, imeLimitY)
+            } else {
+                (ime.top - estH - dp(12f)).coerceIn(minY, max(minY, screenH - estH - dp(40f)))
+            }
         } else {
-            lp.x = max(dp(14f), metrics.widthPixels - estW - dp(16f))
-            lp.y = (metrics.heightPixels * 0.44f).toInt().coerceIn(minY, max(minY, imeLimitY))
+            lp.x = max(dp(14f), screenW - estW - dp(16f))
+            lp.y = (screenH * 0.44f).toInt().coerceIn(minY, max(minY, imeLimitY))
         }
     }
 
@@ -773,17 +864,18 @@ class FloatingOverlayManager(
         val lp = capsuleParams ?: return
         if (!v.isAttachedToWindow) return
         v.post {
-            val metrics = appContext.resources.displayMetrics
-            val w = if (v.width > 0) v.width else dp(60f)
-            val h = if (v.height > 0) v.height else dp(52f)
+            val (screenW, screenH) = liveScreenSize()
+            val w = if (v.width > 0) v.width else dp(62f)
+            val h = if (v.height > 0) v.height else dp(56f)
             val minY = dp(48f)
             val ime = lastImeRect
-            val maxY = if (ime != null && ime.top > minY + h + dp(20f)) {
+            val dockedIme = isDockedBottomIme(ime, screenW, screenH)
+            val maxY = if (dockedIme && ime != null && ime.top > minY + h + dp(20f)) {
                 ime.top - h - dp(12f)
             } else {
-                metrics.heightPixels - h - dp(24f)
+                screenH - h - dp(24f)
             }
-            val maxX = max(dp(10f), metrics.widthPixels - w - dp(10f))
+            val maxX = max(dp(10f), screenW - w - dp(10f))
             val clampedX = lp.x.coerceIn(dp(10f), maxX)
             val clampedY = lp.y.coerceIn(minY, max(minY, maxY))
             if (clampedX != lp.x || clampedY != lp.y) {

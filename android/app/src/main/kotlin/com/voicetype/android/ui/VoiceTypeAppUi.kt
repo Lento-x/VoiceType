@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -218,11 +219,18 @@ fun VoiceTypeRootScreen(repo: SettingsRepository) {
             }
         },
     ) { innerPadding ->
+        // 平板大屏横竖屏适配：居中最大宽度 720dp，手机端保持全宽，平板横屏不拉伸变形
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
+                .padding(innerPadding),
+            contentAlignment = Alignment.TopCenter,
         ) {
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 720.dp)
+                    .fillMaxSize()
+            ) {
             when (activeTab) {
                 0 -> PermissionsAndSandboxTab(
                     permStatus = permStatus,
@@ -351,6 +359,7 @@ fun VoiceTypeRootScreen(repo: SettingsRepository) {
                         scope.launch { snackbarHostState.showSnackbar("上下文与高级设置已保存并生效") }
                     },
                 )
+            }
             }
         }
     }
@@ -777,10 +786,10 @@ private fun PermissionsAndSandboxTab(
             }
         }
 
-        // VIVO OriginOS 专属防墓碑冻结独立卡片（重点突出，不再折叠隐藏！）
+        // VIVO / iQOO 手机和平板专属防墓碑冻结独立卡片（重点突出，不再折叠隐藏！）
         SectionCard(
-            title = "VIVO 手机防墓碑冻结必做 3 步（根治无障碍掉线）",
-            subtitle = "安卓上面的“5/5”管不到 VIVO 自家的墓碑冻结！下面 3 项只需设一次，无障碍就能永久常驻后台",
+            title = "VIVO / iQOO 手机和平板防冻结必做 3 步",
+            subtitle = "安卓上面的“5/5”管不到 OriginOS 自家的墓碑冻结！下面 3 项只需设一次，无障碍就能永久常驻后台",
         ) {
             VivoStepRow(
                 title = "① 允许后台高耗电（最关键！）",

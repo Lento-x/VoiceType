@@ -53,7 +53,11 @@ object PermissionHelper {
     fun isVivoDevice(): Boolean {
         val m = Build.MANUFACTURER.orEmpty().lowercase()
         val b = Build.BRAND.orEmpty().lowercase()
-        return m.contains("vivo") || b.contains("vivo") || b.contains("iqoo")
+        return m.contains("vivo") || b.contains("vivo") || b.contains("iqoo") || m.contains("bbk")
+    }
+
+    fun isTabletDevice(context: Context): Boolean {
+        return context.resources.configuration.smallestScreenWidthDp >= 600
     }
 
     fun inspect(context: Context): PermissionSnapshot {
@@ -149,6 +153,7 @@ object PermissionHelper {
     fun getLauncherPackages(context: Context): Set<String> {
         val set = mutableSetOf(
             "com.bbk.launcher2",
+            "com.vivo.pad.launcher",
             "com.vivo.hiboard",
             "com.android.launcher",
             "com.android.launcher3",
