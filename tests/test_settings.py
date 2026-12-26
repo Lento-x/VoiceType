@@ -195,6 +195,111 @@ class SettingsTest(unittest.TestCase):
         view._opacity_scale._set(36)
         self.assertFalse(view._dirty)
 
+    def test_voice_cue_volume_is_local_to_application_and_preview_is_explicit(self):
+        view = self.view
+        view.close()
+        preview = view._on_preview_sound = Mock()
+        view.open()
+        view._select_page("appearance")
+        self.root.update()
+        view._volume_scale._set(0)
+        self.assertEqual(0, view._volume_var.get())
+        view._volume_scale._set(12)
+        preview.assert_not_called()
+        def descendants(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from descendants(child)
+        button = next(w for w in descendants(view._pages["appearance"])
+                      if getattr(w, "title", "") == "试听起止音")
+        button.invoke()
+        preview.assert_called_once_with(.12)
+        self.assertEqual(.2, self.cm.data["sound_feedback"]["volume"])
+        self.assertTrue(view._fast_start_var.get())
+        view._fast_start_var.set(False)
+        view._save_and_apply()
+        self.cm.load()
+        self.assertEqual(.12, self.cm.data["sound_feedback"]["volume"])
+        self.assertFalse(self.cm.data["audio"]["fast_start"])
+
+    def test_models_only_save_preserves_unopened_text_pages(self):
+        view = self.view
+        view.close()
+        self.cm.data["system_prompt"] = "  保留提示词开头和末尾  \n"
+        self.cm.data["custom_vocabulary"] = ["后验检验", "一行, 两词"]
+        self.cm.data["context"]["privacy_blacklist"] = ["程序, 标题", "密码框"]
+        expected = copy.deepcopy(self.cm.data)
+        view.open()
+        self.root.update()
+        self.assertEqual({"models"}, set(view._pages))
+        self.assertFalse(view._text_before)
+        view._pick_provider("gemini")
+        view._save_and_apply()
+        self.saved.assert_called_once_with()
+        for name in ("system_prompt", "verbatim_prompt", "custom_vocabulary", "context"):
+            self.assertEqual(expected[name], self.cm.data[name])
+
+    def test_late_prompt_page_tracks_edits_and_preserves_unsaved_text(self):
+        view = self.view
+        view._select_page("prompts")
+        self.root.update()
+        self.assertFalse(view._dirty)
+        prompt = view._sys_prompt_text
+        prompt.insert("end-1c", "追加说明")
+        self.root.update()
+        self.assertTrue(view._dirty)
+        view._select_page("models")
+        view._select_page("prompts")
+        self.assertIs(prompt, view._sys_prompt_text)
+        self.assertTrue(prompt.get("1.0", "end-1c").endswith("追加说明"))
+        prompt.edit_undo()
+        self.root.update()
+        self.assertFalse(view._dirty)
+        view.close()
+        self.assertFalse(view._text_before)
+
+    def test_first_map_and_refresh_keep_form_geometry_and_caret_stable(self):
+        view = self.view
+        view.close()
+        widths = []
+        def record(event):
+            if view._forms.get("deepseek") is event.widget:
+                widths.append(event.width)
+        self.root.bind_all("<Configure>", record, add="+")
+        self.addCleanup(self.root.unbind_all, "<Configure>")
+        view.open()
+        self.root.update()
+        self.assertTrue(widths)
+        self.assertEqual(1.0, view._win.attributes("-alpha"))
+        self.assertEqual({view._forms["deepseek"].winfo_width()}, set(widths))
+        manager = view._provider_forms
+        combo = manager.dropdowns["deepseek"][0][0]
+        combo.icursor(3)
+        def geometry():
+            active = view._provider_var.get()
+            return [(w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+                    for w in (view._scroll_canvas, view._forms[active], manager.dropdowns[active][0][0],
+                              view._modes["smart"], manager.status[active])]
+        for provider in ("gemini", "deepseek", "bailian"):
+            view._pick_provider(provider)
+            self.root.update()
+            initial = geometry()
+            for text in ("正在获取可用模型，仍可手动填写。", "已获取 3000 个模型 · 同类优先，可展开或搜索",
+                         "无法连接模型服务，请检查网络和接口地址，沿用上次列表。"):
+                manager._note(provider, text)
+                self.root.update()
+                self.assertEqual(initial, geometry(), provider)
+        view._pick_provider("deepseek")
+        self.root.update()
+        old = geometry()
+        manager.loader = lambda *_: Catalog(("one", "two"), (), ("two",))
+        manager.load("deepseek", manual=True)
+        self.wait_for_models()
+        self.root.update()
+        self.assertEqual(old, geometry())
+        self.assertEqual(3, combo.index("insert"))
+        self.assertFalse(view._dirty)
+
     def test_draft_keeps_advanced_models_and_applies_hotkey(self):
         view = self.view
         view._pick_provider("bailian")

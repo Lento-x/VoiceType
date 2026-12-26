@@ -11,6 +11,7 @@ if not defined VT_ADB goto missing_adb
 if not exist "%VT_ADB%" goto missing_adb
 set "VT_APK=%~dp0VoiceType-Android.apk"
 if exist "%~dp0dist\新版\VoiceType-Android.apk" set "VT_APK=%~dp0dist\新版\VoiceType-Android.apk"
+if exist "%~dp0release\VoiceType-Android.apk" set "VT_APK=%~dp0release\VoiceType-Android.apk"
 set "VT_PACKAGE=com.voicetype.android"
 echo ================================================================
 echo   VoiceType  /  VIVO 与 iQOO 后台自动恢复辅助工具

@@ -11,14 +11,14 @@ from typing import Callable
 import sounddevice as sd
 from PIL import ImageTk
 
-from config import APP_VERSION, ConfigManager, DEFAULT_SYSTEM_PROMPT, DEFAULT_VERBATIM_PROMPT
+from config import APP_VERSION, ConfigManager, DEFAULT_CUE_VOLUME, DEFAULT_SYSTEM_PROMPT, DEFAULT_VERBATIM_PROMPT
 from context_reader import DEFAULT_PRIVACY_BLACKLIST
 from hotkey import parse_hotkey_spec
 from provider_catalog import BASE_URLS, fetch_catalog, normalized_base
 from settings_providers import ProviderForms
 from settings_widgets import (
     ACTIVE, BACKGROUND, BORDER, CARD, INK, JADE, LINE, MINT, SIDE, SILVER, SUB,
-    Control, OpacityScale, Surface, font, icon, rounded,
+    Control, PercentScale, Surface, font, icon, rounded,
 )
 from startup import is_autostart_enabled, set_autostart
 
@@ -86,11 +86,13 @@ class SettingsWindow:
         on_preview_capsule: Callable[[], None] | None = None,
         icon_image_factory: Callable[[str], object] | None = None,
         catalog_loader: Callable | None = fetch_catalog,
+        on_preview_sound: Callable[[float], None] | None = None,
     ) -> None:
         self._root = root
         self._config = config_manager
         self._on_saved = on_saved
         self._on_preview_capsule = on_preview_capsule
+        self._on_preview_sound = on_preview_sound
         self._icon_image_factory = icon_image_factory
         self._catalog_loader = catalog_loader
 
@@ -100,6 +102,7 @@ class SettingsWindow:
         self._device_choices: list[tuple[str, int | str | None]] = []
         self._nav_buttons: dict[str, Control] = {}
         self._pages: dict[str, tk.Frame] = {}
+        self._text_before: dict[tk.Text, str] = {}
         self._providers: dict[str, Control] = {}
         self._forms: dict[str, tk.Frame] = {}
         self._modes: dict[str, Control] = {}
@@ -136,7 +139,7 @@ class SettingsWindow:
             self._observed.clear()
             self._initial.clear()
         self._win = None
-        for state in (self._nav_buttons, self._pages, self._providers, self._forms,
+        for state in (self._nav_buttons, self._pages, self._text_before, self._providers, self._forms,
                       self._modes, self._keys, self._fields, self._advanced_panels, self._scroll_positions):
             state.clear()
         self._active_page = ""
@@ -171,7 +174,10 @@ class SettingsWindow:
         dp = self._dp
         left, top, right, bottom = get_work_area()
         width = min(dp(972), max(1, right-left-dp(36)))
-        height = min(dp(706), max(1, bottom-top-dp(80)))
+        height = min(dp(746), max(1, bottom-top-dp(80)))
+        # Decide once for this window, so resizing cannot change padding and
+        # set off a second round of reflow around a scrollbar threshold.
+        self._compact = height < dp(735)
         win.minsize(min(width, dp(820)), min(height, dp(470)))
         win.geometry(f"{width}x{height}+{left+(right-left-width)//2}+{top+(bottom-top-height)//2}")
         style = ttk.Style(win)
@@ -199,27 +205,40 @@ class SettingsWindow:
 
         self._footer(main)
         self._heading = self._label(main, "", 17, True)
-        self._heading.pack(fill="x", padx=dp(28), pady=(dp(22), dp(14)))
-        self._scroll_canvas = canvas = tk.Canvas(main, bg=BACKGROUND, bd=0, highlightthickness=0, width=1, height=1)
-        bar = ttk.Scrollbar(main, style="VT.Vertical.TScrollbar", command=canvas.yview)
+        self._heading.pack(fill="x", padx=dp(28),
+                           pady=(dp(14), dp(8)) if self._compact else (dp(22), dp(14)))
+        # Keep the scrollbar out of the width calculation. Packing it in and
+        # out used to rewrap the hints and change whether it was needed.
+        viewport = tk.Frame(main, bg=BACKGROUND)
+        viewport.pack(fill="both", expand=True)
+        gutter = dp(8)
+        self._content_width = max(1, width - dp(202) - gutter)
+        self._scroll_canvas = canvas = tk.Canvas(viewport, bg=BACKGROUND, bd=0, highlightthickness=0,
+                                                 width=1, height=1)
+        bar = ttk.Scrollbar(viewport, style="VT.Vertical.TScrollbar", command=canvas.yview)
         def scroll_changed(first, last):
             bar.set(first, last)
             if float(first) <= 0 and float(last) >= 1:
-                bar.pack_forget()
+                if bar.winfo_manager():
+                    bar.place_forget()
             elif not bar.winfo_manager():
-                bar.pack(side="right", fill="y", before=canvas)
+                bar.place(relx=1, anchor="ne", width=gutter, relheight=1)
         canvas.configure(yscrollcommand=scroll_changed)
-        canvas.pack(fill="both", expand=True)
+        canvas.pack(fill="both", expand=True, padx=(0, gutter))
         self._inner = tk.Frame(canvas, bg=BACKGROUND)
-        self._slot = canvas.create_window(0, 0, anchor="nw", window=self._inner)
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(self._slot, width=e.width))
+        self._slot = canvas.create_window(0, 0, anchor="nw", window=self._inner, width=self._content_width)
+        def resize(event):
+            if event.width > 1 and self._content_width != event.width:
+                self._content_width = event.width
+                canvas.itemconfigure(self._slot, width=event.width)
+        canvas.bind("<Configure>", resize)
         self._inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox(self._slot)))
-        for key in _PAGES:
-            page = self._pages[key] = tk.Frame(self._inner, bg=BACKGROUND)
-            getattr(self, "_build_" + key + "_page")(page)
-        self._select_page("models")
+        # The four secondary pages can contain long prompts and dictionaries.
+        # Construct them only when requested, keeping their drafts on navigation.
+        self._ensure_page("models")
         self._pick_provider(self._provider_var.get())
         self._pick_mode(self._mode_var.get())
+        self._select_page("models")
         self._watch_changes()
 
         win.bind("<MouseWheel>", self._on_mousewheel)
@@ -231,6 +250,15 @@ class SettingsWindow:
         win.bind("<Control-S>", lambda e: self._save_and_apply())
         for i, key in enumerate(_PAGES, 1):
             win.bind(f"<Control-Key-{i}>", lambda e, k=key: self._select_page(k))
+        # Tk/Windows finalizes child HWND sizes on first mapping. Don't show
+        # provisional widget geometry, and never wait for the network here.
+        def reveal(event):
+            if event.widget is win:
+                win.unbind("<Map>", on_map)
+                win.update_idletasks()
+                win.attributes("-alpha", 1.0)
+        on_map = win.bind("<Map>", reveal, add="+")
+        win.attributes("-alpha", 0.0)
         win.deiconify()
         win.lift()
         win.focus_set()
@@ -239,7 +267,15 @@ class SettingsWindow:
         label = tk.Label(parent, text=title, font=font(size, bold), fg=fg,
                          bg=parent.cget("background"), anchor="w", justify="left", bd=0, padx=0, pady=0)
         if wrap:
-            label.bind("<Configure>", lambda e: label.configure(wraplength=max(40, e.width - 2)))
+            # Start with the panel's actual text width. The available space
+            # controls wrapping, not the requested width of the text itself.
+            initial = self._content_width - self._dp(26) - self._dp(22) - 2 * self._dp(18)
+            label.configure(width=1, wraplength=max(40, initial - 2))
+            def fit(event):
+                length = max(40, event.width - 2)
+                if event.width > 1 and int(label.cget("wraplength")) != length:
+                    label.configure(wraplength=length)
+            label.bind("<Configure>", fit)
         return label
 
     def _build_sidebar(self, win):
@@ -287,7 +323,7 @@ class SettingsWindow:
         footer.pack(side="bottom", fill="x")
         tk.Frame(footer, bg=LINE, height=dp(1)).pack(fill="x")
         row = tk.Frame(footer, bg=CARD)
-        row.pack(fill="x", padx=dp(25), pady=dp(13))
+        row.pack(fill="x", padx=dp(25), pady=dp(8 if self._compact else 13))
         Control(row, dp, "保存并生效", self._save_and_apply, "primary", width=126, height=44).pack(side="right")
         Control(row, dp, "取消", self.close, width=78, height=44).pack(side="right", padx=dp(8))
         self._status = self._label(row, "Ctrl + S  保存设置", 9, fg=SUB)
@@ -301,10 +337,14 @@ class SettingsWindow:
         measure = lambda s: int(self._path.tk.call("font", "measure", self._path.cget("font"), s))
         if measure(path) > event.width:
             start = path[:3] + "…"
-            tail = path[3:]
-            while tail and measure(start + tail) > event.width:
-                tail = tail[1:]
-            path = start + tail
+            low, high = 3, len(path)
+            while low < high:
+                mid = (low + high) // 2
+                if measure(start + path[mid:]) > event.width:
+                    low = mid + 1
+                else:
+                    high = mid
+            path = start + path[low:]
         if self._path.cget("text") != path:
             self._path.configure(text=path)
 
@@ -364,6 +404,8 @@ class SettingsWindow:
         self._opacity_label_var = tk.StringVar(self._win, value=f"{int(round(self._opacity_var.get() * 100))}%")
         self._show_waveform_var = tk.BooleanVar(self._win, value=bool(ui_cfg.get("show_waveform", True)))
         self._sound_enabled_var = tk.BooleanVar(self._win, value=bool(sound_cfg.get("enabled", True)))
+        self._volume_var = tk.DoubleVar(self._win, value=float(sound_cfg.get("volume", DEFAULT_CUE_VOLUME)))
+        self._fast_start_var = tk.BooleanVar(self._win, value=bool(audio_cfg.get("fast_start", True)))
 
         self._device_choices = _list_input_devices()
         current_dev = audio_cfg.get("device")
@@ -396,13 +438,8 @@ class SettingsWindow:
     def _watch_changes(self):
         self._observed = {name: var.get() for name, var in vars(self).items()
                           if name.endswith("_var") and name != "_opacity_label_var" and isinstance(var, tk.Variable)}
-        self._texts = (self._sys_prompt_text, self._verb_prompt_text, self._vocab_text, self._blacklist_text)
-        self._text_before = tuple(t.get("1.0", "end-1c") for t in self._texts)
         for name in self._observed:
             self._watch(getattr(self, name), self._mark_dirty)
-        for widget in self._texts:
-            widget.edit_modified(False)
-            widget.bind("<<Modified>>", self._text_edited)
 
     def _text_edited(self, event):
         if event.widget.edit_modified():
@@ -415,7 +452,7 @@ class SettingsWindow:
         self._dirty = self._provider_forms.data() != self._provider_forms.initial_data or any(
             getattr(self, k).get() != v for k, v in self._observed.items()
         ) or any(
-            t.get("1.0", "end-1c") != old for t, old in zip(self._texts, self._text_before)
+            t.get("1.0", "end-1c") != old for t, old in self._text_before.items()
         )
         self._status.configure(text="有未保存的修改    Ctrl + S" if self._dirty else "Ctrl + S  保存设置",
                                fg=JADE if self._dirty else SUB)
@@ -445,14 +482,24 @@ class SettingsWindow:
         if delta:
             canvas.yview_moveto(canvas.yview()[0] + delta / max(1, self._inner.winfo_height()))
 
+    def _ensure_page(self, page_key: str) -> tk.Frame:
+        if page_key not in self._pages:
+            page = tk.Frame(self._inner, bg=BACKGROUND)
+            getattr(self, "_build_" + page_key + "_page")(page)
+            self._pages[page_key] = page
+        return self._pages[page_key]
+
     def _select_page(self, page_key: str):
         self._mask_keys()
+        if page_key == self._active_page:
+            return
+        page = self._ensure_page(page_key)
         if self._active_page:
             self._scroll_positions[self._active_page] = self._scroll_canvas.yview()[0]
             self._pages[self._active_page].pack_forget()
         self._active_page = page_key
         self._heading.configure(text=_PAGES[page_key])
-        self._pages[page_key].pack(fill="x", padx=(self._dp(26), self._dp(22)))
+        page.pack(fill="x", padx=(self._dp(26), self._dp(22)))
         for key, item in self._nav_buttons.items():
             item.selected = key == page_key
             item.redraw()
@@ -461,10 +508,10 @@ class SettingsWindow:
 
     def _panel(self, parent, title, note="", action=None):
         dp = self._dp
-        panel = Surface(parent, dp)
-        panel.pack(fill="x", pady=(0, dp(14)))
+        panel = Surface(parent, dp, padding=(18, 10 if self._compact else 15))
+        panel.pack(fill="x", pady=(0, dp(10 if self._compact else 14)))
         head = tk.Frame(panel.body, bg=CARD)
-        head.pack(fill="x", pady=(0, dp(8)))
+        head.pack(fill="x", pady=(0, dp(4 if self._compact else 8)))
         if action:
             label, fn = action
             Control(head, dp, label, fn, "link", width=105, height=34).pack(side="right")
@@ -475,7 +522,7 @@ class SettingsWindow:
 
     def _hint(self, parent, message):
         label = self._label(parent, message, 9, fg=SUB, wrap=True)
-        label.pack(fill="x", pady=(self._dp(2), self._dp(5)))
+        label.pack(fill="x", pady=(self._dp(1), self._dp(3)) if self._compact else (self._dp(2), self._dp(5)))
         return label
 
     def _row(self, parent, label):
@@ -487,7 +534,7 @@ class SettingsWindow:
     def _field(self, parent, label, var, *, choices=None, readonly=False, secret=None, hint=None):
         dp = self._dp
         row = tk.Frame(parent, bg=CARD)
-        row.pack(fill="x", pady=dp(5))
+        row.pack(fill="x", pady=dp(3 if self._compact else 5))
         row.grid_columnconfigure(0, minsize=dp(113))
         row.grid_columnconfigure(1, weight=1)
         self._label(row, label).grid(row=0, column=0, sticky="w")
@@ -543,6 +590,9 @@ class SettingsWindow:
         widget.pack(fill="x", expand=True)
         widget.insert("1.0", value)
         widget.edit_reset()
+        self._text_before[widget] = widget.get("1.0", "end-1c")
+        widget.edit_modified(False)
+        widget.bind("<<Modified>>", self._text_edited)
         widget.bind("<FocusIn>", lambda e: surface.outline(JADE))
         widget.bind("<FocusOut>", lambda e: surface.outline(BORDER))
         widget.bind("<Tab>", lambda e: e.widget.tk_focusNext().focus_set() or "break")
@@ -562,7 +612,8 @@ class SettingsWindow:
         self._key_vars = {name: getattr(self, f"_{name}_key_var") for name in _PROVIDERS}
         for column, (key, (name, _)) in enumerate(_PROVIDERS.items()):
             cards.columnconfigure(column, weight=1, uniform="service")
-            item = Control(cards, dp, name, lambda k=key: self._pick_provider(k), "choice", height=70)
+            item = Control(cards, dp, name, lambda k=key: self._pick_provider(k), "choice",
+                           height=66 if self._compact else 70)
             item.grid(row=0, column=column, sticky="ew", padx=(0 if column == 0 else dp(8), 0))
             self._providers[key] = item
             self._watch(self._key_vars[key], lambda *_: self._show_key_status())
@@ -572,7 +623,7 @@ class SettingsWindow:
             box = self._forms[key] = tk.Frame(panel, bg=CARD)
             self._field(box, "API 密钥", self._key_vars[key], secret=key,
                         hint=f"留空时读取 {env[0]}。在此输入的密钥会以明文保存到本机配置文件。")
-            tk.Frame(box, bg=LINE, height=dp(1)).pack(fill="x", pady=(dp(8), dp(2)))
+            tk.Frame(box, bg=LINE, height=dp(1)).pack(fill="x", pady=(dp(4 if self._compact else 8), dp(2)))
             manager.catalog_row(key, box)
             if key == "deepseek":
                 manager.model_field(key, box, "润色模型", self._deepseek_chat_model_var, "text", ("deepseek-chat",))
@@ -594,7 +645,7 @@ class SettingsWindow:
         )):
             modes.columnconfigure(i, weight=1, uniform="mode")
             item = Control(modes, dp, title, lambda k=key: self._pick_mode(k), "choice",
-                           subtitle=note, height=72)
+                           subtitle=note, height=66 if self._compact else 72)
             item.grid(row=0, column=i, sticky="ew", padx=(dp(8) if i else 0, 0))
             self._modes[key] = item
 
@@ -612,7 +663,7 @@ class SettingsWindow:
 
         button = Control(box, dp, "接口与高级参数  ＋", expand, "link", width=150, height=36)
         self._advanced_panels[key] = (details, button)
-        button.pack(anchor="w", pady=(dp(4), 0))
+        button.pack(anchor="w", pady=(dp(2 if self._compact else 4), 0))
         url = self._provider_forms.urls[key]
         self._field(details, "接口地址", url)
         Control(details, dp, "恢复官方接口", lambda: url.set(BASE_URLS[key]), "link", width=116,
@@ -677,6 +728,8 @@ class SettingsWindow:
         self._toggle(panel, "登录 Windows 时启动", self._autostart_var)
         audio = self._panel(parent, "录音")
         self._field(audio, "麦克风", self._device_var, choices=[d[0] for d in self._device_choices])
+        self._toggle(audio, "快速开麦", self._fast_start_var,
+                     "预先准备麦克风，按下快捷键才开始采音。若耳机切换异常，可关闭。")
         self._field(audio, "最短时长（秒）", self._min_dur_var)
         self._field(audio, "最长时长（秒）", self._max_dur_var,
                     hint="短于最短时长的误触会丢弃，达到最长时长时会自动结束并转写。")
@@ -724,13 +777,25 @@ class SettingsWindow:
         value = self._label(row, "", 10, True, JADE)
         value.configure(textvariable=self._opacity_label_var)
         value.pack(side="right", padx=(dp(12), 0))
-        self._opacity_scale = OpacityScale(row, dp, self._opacity_var)
+        self._opacity_scale = PercentScale(row, dp, self._opacity_var, minimum=35)
         self._opacity_scale.pack(fill="x", padx=(dp(32), 0), pady=dp(2))
         self._toggle(panel, "显示实时音量波形", self._show_waveform_var)
         for var in (self._position_var, self._opacity_var, self._show_waveform_var):
             self._watch(var, self._draw_preview)
-        audio = self._panel(parent, "提示音")
+        action = ("试听起止音", lambda: self._on_preview_sound(self._volume_var.get())) if self._on_preview_sound else None
+        audio = self._panel(parent, "提示音", action=action)
         self._toggle(audio, "播放提示音", self._sound_enabled_var, "开始录音、结束录音和转写失败时发声。")
+        row = self._row(audio, "起止音量")
+        percent = self._label(row, "", 10, True, JADE)
+        percent.configure(width=5, anchor="e")
+        percent.pack(side="right", padx=(dp(12), 0))
+        def update_volume(*_):
+            percent.configure(text=f"{round(self._volume_var.get() * 100)}%")
+        self._watch(self._volume_var, update_volume)
+        update_volume()
+        self._volume_scale = PercentScale(row, dp, self._volume_var)
+        self._volume_scale.pack(fill="x", padx=(dp(20), 0), pady=dp(2))
+        self._hint(audio, "只调整开始和结束两声，试听不会打开麦克风。")
 
     def draft_appearance(self) -> dict:
         return dict(position=self._position_label_to_code(self._position_var.get()),
@@ -765,13 +830,16 @@ class SettingsWindow:
                 canvas.create_line(px, cy-dp(n/2), px, cy+dp(n/2), fill=blend(MINT), width=dp(3), capstyle="round")
 
     def _reset_blacklist(self) -> None:
+        self._ensure_page("context")
         self._blacklist_text.replace("1.0", "end-1c", ", ".join(DEFAULT_PRIVACY_BLACKLIST))
 
     def _reset_system_prompt(self) -> None:
+        self._ensure_page("prompts")
         self._sys_prompt_text.delete("1.0", "end")
         self._sys_prompt_text.insert("1.0", DEFAULT_SYSTEM_PROMPT)
 
     def _reset_verbatim_prompt(self) -> None:
+        self._ensure_page("prompts")
         self._verb_prompt_text.delete("1.0", "end")
         self._verb_prompt_text.insert("1.0", DEFAULT_VERBATIM_PROMPT)
 
@@ -869,12 +937,15 @@ class SettingsWindow:
         data["clipboard_restore_delay"] = restore_delay
         data["exclude_from_clipboard_history"] = bool(self._exclude_history_var.get())
 
-        data["system_prompt"] = self._sys_prompt_text.get("1.0", "end").strip()
-        data["verbatim_prompt"] = self._verb_prompt_text.get("1.0", "end").strip()
-        raw_vocab_lines = self._vocab_text.get("1.0", "end").splitlines()
-        data["custom_vocabulary"] = [line.strip() for line in raw_vocab_lines if line.strip()]
+        if "prompts" in self._pages:
+            data["system_prompt"] = self._sys_prompt_text.get("1.0", "end").strip()
+            data["verbatim_prompt"] = self._verb_prompt_text.get("1.0", "end").strip()
+        if "context" in self._pages:
+            raw_vocab_lines = self._vocab_text.get("1.0", "end").splitlines()
+            data["custom_vocabulary"] = [line.strip() for line in raw_vocab_lines if line.strip()]
 
         data.setdefault("audio", {})["device"] = self._resolve_selected_device()
+        data["audio"]["fast_start"] = bool(self._fast_start_var.get())
 
         ui_cfg = data.setdefault("ui", {})
         ui_cfg["position"] = self._position_label_to_code(self._position_var.get())
@@ -882,6 +953,7 @@ class SettingsWindow:
         ui_cfg["show_waveform"] = bool(self._show_waveform_var.get())
 
         data.setdefault("sound_feedback", {})["enabled"] = bool(self._sound_enabled_var.get())
+        data["sound_feedback"]["volume"] = round(self._volume_var.get(), 2)
 
         ctx_cfg = data.setdefault("context", {})
         ctx_cfg["enabled"] = bool(self._ctx_enabled_var.get())
@@ -889,8 +961,9 @@ class SettingsWindow:
         ctx_cfg["use_session_memory"] = bool(self._ctx_memory_var.get())
         ctx_cfg["always_polish_with_context"] = bool(self._ctx_always_polish_var.get())
         ctx_cfg["max_chars"] = ctx_max_chars
-        raw_bl = self._blacklist_text.get("1.0", "end-1c").replace("，", ",").replace("\n", ",")
-        ctx_cfg["privacy_blacklist"] = [tok.strip() for tok in raw_bl.split(",") if tok.strip()]
+        if "context" in self._pages:
+            raw_bl = self._blacklist_text.get("1.0", "end-1c").replace("，", ",").replace("\n", ",")
+            ctx_cfg["privacy_blacklist"] = [tok.strip() for tok in raw_bl.split(",") if tok.strip()]
 
         providers = data.setdefault("providers", {})
         for name in self._provider_forms.original:

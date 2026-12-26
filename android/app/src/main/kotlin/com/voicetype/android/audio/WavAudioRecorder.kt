@@ -41,80 +41,59 @@ class WavAudioRecorder(
     val isRecording: Boolean
         get() = isRecordingFlag.get()
 
+    /** Constructed off the UI thread on touch-down, still in RECORDSTATE_STOPPED. */
     @SuppressLint("MissingPermission")
-    fun start(
+    internal fun prepareInput(): AudioRecord {
+        val channel = AudioFormat.CHANNEL_IN_MONO
+        val encoding = AudioFormat.ENCODING_PCM_16BIT
+        val minSize = AudioRecord.getMinBufferSize(sampleRate, channel, encoding)
+        check(minSize > 0) { "设备不支持 16kHz 单声道录音" }
+        // Keep headroom for scheduler stalls. The read size below, not the
+        // capacity of this ring buffer, controls when the first PCM is delivered.
+        val capacity = max(minSize * 2, sampleRate * 2 / 5)
+        for (source in intArrayOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)) {
+            val input = try {
+                AudioRecord(source, sampleRate, channel, encoding, capacity)
+            } catch (_: IllegalArgumentException) {
+                continue
+            }
+            if (input.state == AudioRecord.STATE_INITIALIZED) return input
+            input.release()
+        }
+        throw IllegalStateException("麦克风初始化未就绪，请检查录音权限是否已授予")
+    }
+
+    internal fun start(
+        recorder: AudioRecord,
         onLevel: (Float) -> Unit,
         onDurationTick: (Long) -> Unit,
         onMaxDurationReached: () -> Unit,
         onCaptureInterrupted: (() -> Unit)? = null,
     ): Boolean {
         if (!isRecordingFlag.compareAndSet(false, true)) {
+            recorder.release()
             return false
         }
-
-        val channelConfig = AudioFormat.CHANNEL_IN_MONO
-        val encoding = AudioFormat.ENCODING_PCM_16BIT
-        val minBufSize = try {
-            AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
-        } catch (e: Exception) {
-            isRecordingFlag.set(false)
-            throw e
-        }
-        if (minBufSize <= 0) {
-            isRecordingFlag.set(false)
-            throw IllegalStateException("设备不支持 16kHz 单声道录音 (minBufSize=$minBufSize)")
-        }
-
-        val bufferSize = max(minBufSize * 2, sampleRate * 2 / 5) // 至少 200ms 缓冲
-        val recorder = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                sampleRate,
-                channelConfig,
-                encoding,
-                bufferSize,
-            ).let { candidate ->
-                if (candidate.state == AudioRecord.STATE_INITIALIZED) {
-                    candidate
-                } else {
-                    candidate.release()
-                    AudioRecord(
-                        MediaRecorder.AudioSource.MIC,
-                        sampleRate,
-                        channelConfig,
-                        encoding,
-                        bufferSize,
-                    )
-                }
-            }
-        } catch (e: Exception) {
-            isRecordingFlag.set(false)
-            throw IllegalStateException("初始化麦克风失败: ${e.message}", e)
-        }
-
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
-            isRecordingFlag.set(false)
-            throw IllegalStateException("麦克风初始化未就绪，请检查录音权限是否已授予")
-        }
-
-        synchronized(pcmLock) {
-            pcmBuffer = ByteArrayOutputStream(sampleRate * 2 * 10)
-        }
-
         audioRecord = recorder
-        startElapsedMs = SystemClock.elapsedRealtime()
         try {
             recorder.startRecording()
             check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "麦克风未进入录音状态" }
+            startElapsedMs = SystemClock.elapsedRealtime()
+            synchronized(pcmLock) {
+                pcmBuffer = ByteArrayOutputStream(sampleRate * 2)
+            }
         } catch (e: Exception) {
             cancel()
             throw e
         }
 
         captureThread = Thread({
-            val chunk = ShortArray(sampleRate / 25) // 40ms 块 -> ~25fps 流畅波形
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
+            val chunk = ShortArray(max(1, sampleRate / 100)) // 首块 10ms，音量仍最多每 40ms 刷新
             val byteBuf = ByteArray(chunk.size * 2)
+            var lastLevelMs = -40L
+            var levelSamples = 0
+            var levelEnergy = 0.0
             var lastTickMs = 0L
             var unexpectedBreak = false
             try {
@@ -126,24 +105,26 @@ class WavAudioRecorder(
                         unexpectedBreak = isRecordingFlag.get()
                         break
                     }
+                    val elapsed = SystemClock.elapsedRealtime() - startElapsedMs
                     if (readCount > 0) {
-                        var sumSq = 0.0
                         for (i in 0 until readCount) {
                             val s = chunk[i].toInt()
                             byteBuf[i * 2] = (s and 0xFF).toByte()
                             byteBuf[i * 2 + 1] = ((s ushr 8) and 0xFF).toByte()
-                            val norm = s / 32768.0
-                            sumSq += norm * norm
+                            levelEnergy += (s * s).toDouble()
                         }
+                        levelSamples += readCount
                         synchronized(pcmLock) {
                             if (audioRecord === recorder) pcmBuffer.write(byteBuf, 0, readCount * 2)
                         }
-                        val rms = sqrt(sumSq / readCount)
-                        val level = computePerceptualLevel(rms)
-                        onLevel(level)
+                        if (elapsed - lastLevelMs >= 40L) {
+                            lastLevelMs = elapsed
+                            onLevel(computePerceptualLevel(sqrt(levelEnergy / levelSamples) / 32768.0))
+                            levelSamples = 0
+                            levelEnergy = 0.0
+                        }
                     }
 
-                    val elapsed = SystemClock.elapsedRealtime() - startElapsedMs
                     if (elapsed - lastTickMs >= 200L) {
                         lastTickMs = elapsed
                         onDurationTick(elapsed)

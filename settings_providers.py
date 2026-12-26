@@ -187,6 +187,9 @@ class ProviderForms:
                                                 "link", width=91, height=34)
         button.pack(side="right")
         self.status[provider] = status = o._label(bar, "", size=9, fg=SUB, wrap=True)
+        # Reserve two lines so loading, success and error text never move
+        # the model input (or the insertion caret) under the user's pointer.
+        status.configure(height=2)
         status.pack(side="left", expand=True, fill="x")
         self.dropdowns[provider] = []
         o._watch(o._key_vars[provider], lambda *_: self.invalidate(provider))

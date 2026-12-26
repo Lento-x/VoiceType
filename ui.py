@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import io
 import logging
 import math
 import os
@@ -11,6 +12,7 @@ import queue
 import threading
 import time
 import tkinter as tk
+import wave
 from pathlib import Path
 from typing import Callable
 
@@ -18,7 +20,7 @@ import numpy as np
 import pystray
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from config import APP_VERSION
+from config import APP_VERSION, DEFAULT_CUE_VOLUME
 
 try:
     import winsound
@@ -347,6 +349,27 @@ def _update_layered_rgba(hwnd: int, img: Image.Image, x: int, y: int, global_alp
         user32.ReleaseDC(0, screen_dc)
 
 
+def _cue_wav(frequencies: tuple[int, ...], duration_ms: int, volume: float) -> bytes:
+    """短正弦提示音，首尾平滑到零。试听时在两声之间留出空隙。"""
+    rate = 48000
+    count = round(rate * max(15, min(500, duration_ms)) / 1000)
+    attack, release = min(count // 3, 240), min(count // 2, 864)
+    envelope = np.ones(count)
+    envelope[:attack] = 0.5 - 0.5 * np.cos(np.linspace(0, np.pi, attack))
+    envelope[-release:] = 0.5 + 0.5 * np.cos(np.linspace(0, np.pi, release))
+    envelope *= 32767 * max(0.0, min(1.0, volume))
+    phase = np.arange(count) * (2 * np.pi / rate)
+    data = io.BytesIO()
+    with wave.open(data, "wb") as wav:
+        wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        for i, freq in enumerate(frequencies):
+            if i:
+                wav.writeframesraw(bytes(rate // 4 * 2))
+            samples = np.sin(phase * max(37, min(20000, freq))) * envelope
+            wav.writeframesraw(np.rint(samples).astype("<i2").tobytes())
+    return data.getvalue()
+
+
 class SoundFeedback:
     """基于 Windows 原生 winsound 的异步轻提示音播放器（永不阻塞主流程）。"""
 
@@ -357,13 +380,10 @@ class SoundFeedback:
         stop_freq: int = 660,
         error_freq: int = 400,
         duration_ms: int = 45,
+        volume: float = DEFAULT_CUE_VOLUME,
     ) -> None:
-        self.enabled = bool(enabled)
-        self.start_freq = int(start_freq)
-        self.stop_freq = int(stop_freq)
-        self.error_freq = int(error_freq)
-        self.duration_ms = int(duration_ms)
-        self._queue: queue.Queue[tuple[int, int] | None] = queue.Queue()
+        self.update(enabled, start_freq, stop_freq, error_freq, duration_ms, volume)
+        self._queue: queue.Queue[bytes | tuple[int, int] | None] = queue.Queue()
         self._worker = threading.Thread(target=self._loop, name="SoundFeedback", daemon=True)
         self._worker.start()
 
@@ -374,20 +394,29 @@ class SoundFeedback:
         stop_freq: int = 660,
         error_freq: int = 400,
         duration_ms: int = 45,
+        volume: float = DEFAULT_CUE_VOLUME,
     ) -> None:
         self.enabled = bool(enabled)
         self.start_freq = int(start_freq)
         self.stop_freq = int(stop_freq)
         self.error_freq = int(error_freq)
         self.duration_ms = int(duration_ms)
+        self.volume = max(0.0, min(1.0, volume))
+        # Render once, never on the hotkey/recording path.
+        self._start = _cue_wav((self.start_freq,), self.duration_ms, self.volume)
+        self._stop = _cue_wav((self.stop_freq,), self.duration_ms, self.volume)
 
     def play_start(self) -> None:
-        if self.enabled:
-            self._queue.put((self.start_freq, self.duration_ms))
+        if self.enabled and self.volume:
+            self._queue.put(self._start)
 
     def play_stop(self) -> None:
-        if self.enabled:
-            self._queue.put((self.stop_freq, self.duration_ms))
+        if self.enabled and self.volume:
+            self._queue.put(self._stop)
+
+    def preview(self, volume: float) -> None:
+        if volume > 0:
+            self._queue.put(_cue_wav((self.start_freq, self.stop_freq), self.duration_ms, volume))
 
     def play_error(self) -> None:
         if self.enabled:
@@ -401,10 +430,13 @@ class SoundFeedback:
             item = self._queue.get()
             if item is None:
                 break
-            freq, duration = item
             if winsound is None:
                 continue
             try:
+                if isinstance(item, bytes):
+                    winsound.PlaySound(item, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+                    continue
+                freq, duration = item
                 safe_freq = max(37, min(32767, int(freq)))
                 safe_dur = max(15, min(500, int(duration)))
                 winsound.Beep(safe_freq, safe_dur)
@@ -766,7 +798,7 @@ class StatusCapsule:
         self._pill_w = pill_w
         self._pos_x, self._pos_y, self._win_w, self._win_h = self._compute_geometry(pill_w)
         if not self._visible:
-            self._fade = 0.25
+            self._fade = 0.8 if self._state == "listening" else 0.25
         self._fading_out = False
         self._present_frame()
         user32.SetWindowPos(
@@ -921,7 +953,7 @@ class StatusCapsule:
                 if fade_changed or self._state in ("listening", "transcribing"):
                     self._present_frame()
 
-        self._root.after(30 if self._visible else 45, self._tick)
+        self._root.after(30 if self._visible else 15, self._tick)
 
 
 def create_tray_icon_image(state: str = "idle") -> Image.Image:

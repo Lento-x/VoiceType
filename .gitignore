@@ -11,6 +11,7 @@ env/
 # PyInstaller / Android 打包产物
 build/
 dist/
+/release/
 *.spec
 VoiceType.exe
 VoiceType-Android.apk

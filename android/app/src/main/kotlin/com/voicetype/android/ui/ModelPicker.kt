@@ -29,8 +29,10 @@ import com.voicetype.android.transcriber.CatalogException
 import com.voicetype.android.transcriber.ModelCatalog
 import com.voicetype.android.transcriber.ModelDiscovery
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 /** Bound to the Activity's ViewModel only. No credentials or fetched catalogs go in saved state. */
 internal class CatalogCache {
@@ -60,15 +62,20 @@ internal fun CatalogRow(draft: ModelDraft, saved: VoiceTypeConfig, cache: Catalo
     val auto = draft.matchesSaved(saved) && key.isNotBlank()
     var refresh by remember(id, address, key) { mutableIntStateOf(0) }
     var catalog by remember(id, address, key) { mutableStateOf(cache.get(draft)) }
-    var busy by remember(id, address, key) { mutableStateOf(false) }
+    var busy by remember(id, address, key) { mutableStateOf(auto && catalog == null) }
     var error by remember(id, address, key) { mutableStateOf("") }
+    var showError by remember(id, address, key) { mutableStateOf(false) }
     LaunchedEffect(id, address, key, auto, refresh) {
         if (catalog == null) cache.forget(id)
-        if (refresh == 0 && (!auto || catalog != null)) return@LaunchedEffect
+        if (refresh == 0 && (!auto || catalog != null)) {
+            busy = false
+            return@LaunchedEffect
+        }
         error = ""
         busy = true
         try {
-            val result = cache.service.fetch(draft.provider, address, key)
+            // OkHttp's first construction also belongs off the composition thread.
+            val result = withContext(Dispatchers.IO) { cache.service.fetch(draft.provider, address, key) }
             currentCoroutineContext().ensureActive()
             cache.put(draft, result)
             catalog = result
@@ -84,26 +91,45 @@ internal fun CatalogRow(draft: ModelDraft, saved: VoiceTypeConfig, cache: Catalo
     }
     val available = catalog
     val status = when {
-        busy -> "获取模型中，可继续填写。"
+        busy -> "获取中，可继续填写。"
         error.isNotBlank() -> error.trimEnd('。') + if (catalog != null) "。仍可选上次结果。" else "。"
         available != null -> (if (available.partial) "部分结果" else "已获取") +
-            " ${available.ids.size} 个模型，点击箭头选择。"
-        key.isBlank() -> "填好密钥后可刷新模型。"
-        else -> "可用当前设置刷新模型。"
+            " ${available.ids.size} 个模型"
+        key.isBlank() -> "填好密钥后可刷新。"
+        else -> "可刷新模型列表。"
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(status, Modifier.weight(1f), style = type.bodySmall,
-            color = if (error.isNotEmpty()) colors.error else if (catalog != null) colors.primary else colors.onSurfaceVariant)
+        // Always reserve two lines and the same icon slot. Neither a delayed
+        // response nor a long error should move the field under a typing user.
+        val details = if (error.isNotBlank()) Modifier.clickable(onClickLabel = "查看完整原因") {
+            showError = true
+        } else Modifier
+        // minLines alone is not stable for CJK fallback fonts at large font
+        // scales. Give every status the same two-line slot for this density.
+        val line = with(LocalDensity.current) { type.bodySmall.lineHeight.toDp() }
+        Box(Modifier.weight(1f).height(maxOf(48.dp, line * 2 + 8.dp)).then(details),
+            contentAlignment = Alignment.CenterStart) {
+            Text(status, style = type.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                color = if (error.isNotEmpty()) colors.error else if (catalog != null) colors.primary else colors.onSurfaceVariant)
+        }
         TextButton(
             onClick = { focus.clearFocus(); refresh++ },
             enabled = !busy && key.isNotBlank(),
             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
         ) {
-            if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            if (busy) CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
             else Mark(Glyph.Refresh, Modifier.size(17.dp))
             Spacer(Modifier.width(5.dp))
             Text("刷新模型")
         }
+    }
+    if (showError && error.isNotBlank()) {
+        AlertDialog(
+            onDismissRequest = { showError = false },
+            title = { Text("获取模型失败") },
+            text = { GuardProviderEditor(); Text(status) },
+            confirmButton = { TextButton({ showError = false }) { Text("知道了") } },
+        )
     }
     return catalog
 }
@@ -169,32 +195,34 @@ private fun ModelDialog(
         ) {
             val compact = maxHeight.value / LocalDensity.current.fontScale < 330
             val showInline = compact && searching && maxWidth >= 390.dp && query.isNotBlank()
+            // Preserve both the search box and list height if the catalog arrives
+            // while browsing presets, or while narrowing a search to one match.
+            val rows = remember { names.size.coerceIn(2, 7) }
+            val target = (118 + rows * 56).dp * LocalDensity.current.fontScale
             Surface(
-                Modifier.widthIn(max = 530.dp).fillMaxWidth(),
+                Modifier.widthIn(max = 530.dp).fillMaxWidth().height(minOf(maxHeight, target)),
                 shape = panelShape, color = colors.surface,
             ) {
                 Column(Modifier.padding(horizontal = 18.dp, vertical = if (compact) 4.dp else 14.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        if (names.size > 5) {
-                            OutlinedTextField(query, { query = it }, Modifier.weight(1f)
-                                .onFocusChanged { searching = it.isFocused },
-                                label = { Text("搜索" + label.substringBefore('（'), style = type.bodySmall) },
-                                placeholder = { Hint("输入名称或关键词") }, singleLine = true,
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Search),
-                                keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
-                                textStyle = type.bodyMedium, shape = controlShape)
-                            if (showInline) {
-                                val count = sections.values.sumOf { it.size }
-                                val match = sections.values.singleOrNull()?.singleOrNull()
-                                TextButton(
-                                    onClick = { if (match == null) focus.clearFocus() else choose(match) },
-                                    modifier = Modifier.weight(.8f),
-                                ) {
-                                    Text(if (match != null) "选用 $match" else if (count > 0) "查看 $count 项" else "没有匹配项",
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
+                        OutlinedTextField(query, { query = it }, Modifier.weight(1f)
+                            .onFocusChanged { searching = it.isFocused },
+                            label = { Text("搜索" + label.substringBefore('（'), style = type.bodySmall) },
+                            placeholder = { Hint("输入名称或关键词") }, singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+                            textStyle = type.bodyMedium, shape = controlShape)
+                        if (showInline) {
+                            val count = sections.values.sumOf { it.size }
+                            val match = sections.values.singleOrNull()?.singleOrNull()
+                            TextButton(
+                                onClick = { if (match == null) focus.clearFocus() else choose(match) },
+                                modifier = Modifier.weight(.8f),
+                            ) {
+                                Text(if (match != null) "选用 $match" else if (count > 0) "查看 $count 项" else "没有匹配项",
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
-                        } else Text("选择$label", Modifier.weight(1f), style = type.titleMedium)
+                        }
                         IconButton(onClick = dismiss, modifier = Modifier.semantics { contentDescription = "关闭选择" }) {
                             Mark(Glyph.Close)
                         }

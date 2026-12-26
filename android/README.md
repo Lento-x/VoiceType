@@ -1,14 +1,18 @@
-# VoiceType Android 2.0.0
+# VoiceType Android 2.0.1
 
 手机与平板共用一个 APK。首页可查看语音输入状态、试说、控制后台连接和找回转写。窄屏使用底部导航，平板使用侧边导航，宽度足够时分成两栏。界面跟随系统深浅色、字体和显示大小。
 
 ## 安装和首次配置
 
-1. 下载 [VoiceType-Android.apk](https://github.com/Lento-x/VoiceType/releases/download/v2.0.0/VoiceType-Android.apk)。已有旧版时优先覆盖安装，签名不一致请先核对来源。卸载会清除私有配置与备份。
+1. 下载 [VoiceType-Android.apk](https://github.com/Lento-x/VoiceType/releases/download/v2.0.1/VoiceType-Android.apk)，手机和平板使用同一安装包。已有旧版时优先覆盖安装，签名不一致请先核对来源。卸载会清除私有配置与备份。
 2. 打开应用，在“权限”页检查麦克风、无障碍服务、悬浮窗、常驻通知和电池优化白名单。点每一行可进入对应设置。请确认“VoiceType 输入框感知服务”已经**连接**，只勾选系统开关未必完成了绑定。
 3. 如果侧载应用的无障碍开关为灰色，展开“无障碍开关变灰了？”。核实安装来源可信后再按系统提示操作。系统“无障碍快捷方式”会切换服务，建议只开启无障碍服务。
 4. 在“模型”页选择内置服务或新增兼容供应商，填写 API 密钥和模型，点“保存并生效”。“已填写”只表示密钥已配置。
 5. 回到“首页”点试说输入框。点悬浮球开始录音，点“结束”转写，点“×”取消。未满 0.4 秒的录音会被丢弃。悬浮球可以拖动，待命时长按可暂时收起，再点输入框即可唤出。
+
+在 2.0.1 中，手指按下时在后台准备录音设备，轻触确认后才开始采音。长按、拖动和取消都会放弃此次准备。初始化超过 5 秒将取消本次启动，避免设备恢复后意外开麦。悬浮球、结束和取消按钮不再播放系统点击声，触觉反馈仍可单独设置。
+
+“模型”页的刷新提示按当前字号留出两行空间。获取失败时点提示可查看完整原因，原来的模型仍可手动编辑。
 
 模型和输入偏好的草稿可在切页和旋转时保留。“服务开关”中的总开关、自动恢复和始终显示悬浮球即时生效。编辑其他页后再保存，也会保留刚改动的开关。
 
@@ -31,9 +35,9 @@
 
 ### 可选电脑辅助工具
 
-普通安装不需要电脑授权。Release 中的 [VoiceType-VIVO-AutoHeal.bat](https://github.com/Lento-x/VoiceType/releases/download/v2.0.0/VoiceType-VIVO-AutoHeal.bat) 对应源码中的 `一键开启VIVO无障碍永久自愈.bat`。它会申请修改系统安全设置、麦克风、通知、悬浮窗和电池白名单，可选先覆盖安装。授权范围较大，只有明确需要自动恢复并信任这台电脑和安装包时才使用。
+普通安装不需要电脑授权。Release 中的 [VoiceType-VIVO-AutoHeal.bat](https://github.com/Lento-x/VoiceType/releases/download/v2.0.1/VoiceType-VIVO-AutoHeal.bat) 对应源码中的 `一键开启VIVO无障碍永久自愈.bat`。它会申请修改系统安全设置、麦克风、通知、悬浮窗和电池白名单，可选先覆盖安装。授权范围较大，只有明确需要自动恢复并信任这台电脑和安装包时才使用。
 
-仅连接目标设备，打开 USB 调试并允许连接。运行脚本后核对型号、序列号和 APK 路径。选择 **A** 仅授权已安装的版本，**I** 先覆盖安装再授权，**Q** 退出。工作区有 `dist/新版/VoiceType-Android.apk` 时脚本优先显示该路径，其他情况下显示脚本同目录的 APK。设备数量异常或主要授权失败时脚本会中止。请回到应用确认实际连接和各项权限。操作完成后可关闭 USB 调试。
+仅连接目标设备，打开 USB 调试并允许连接。运行脚本后核对型号、序列号和 APK 路径。选择 **A** 仅授权已安装的版本，**I** 先覆盖安装再授权，**Q** 退出。源码目录的脚本按 `release/`、旧版 `dist/新版/`、脚本所在目录的顺序查找 `VoiceType-Android.apk`。单独下载的脚本和 APK 请放在同一文件夹。设备数量异常或主要授权失败时脚本会中止。请回到应用确认实际连接和各项权限。操作完成后可关闭 USB 调试。
 
 ## 转写、隐私与恢复
 
@@ -49,13 +53,18 @@
 ```powershell
 Set-Location android
 .\gradlew.bat :app:testDebugUnitTest :app:assembleLocal :app:lintLocal --max-workers=2
+$buildExit = $LASTEXITCODE
 Set-Location ..
+if ($buildExit -ne 0) { throw "Android 构建或测试失败" }
 python tests\verify_apk.py --variant local
+if ($LASTEXITCODE -ne 0) { throw "APK 校验失败" }
+New-Item -ItemType Directory -Force -Path .\release | Out-Null
+Copy-Item -LiteralPath .\android\app\build\outputs\apk\local\app-local.apk -Destination .\release\VoiceType-Android.apk
 ```
 
-日常安装包在 `android/app/build/outputs/apk/local/app-local.apk`。GitHub v2.0.0 使用 `local` 构建，关闭应用调试，沿用 v1.0.0 的原构建机调试证书以支持覆盖升级。应用 ID 为 `com.voicetype.android`，版本代码为 2。旧版版本代码为 1，不保证可以直接降级。其他构建机自动生成的证书通常不同，应用商店分发请用 `release` 并独立配置签名。开发时可用 `:app:assembleDebug` 和 `python tests/verify_apk.py` 构建和核对调试包。
+校验成功后，手机和平板通用的安装包会复制到 `release/VoiceType-Android.apk`，与 Windows 程序放在一起。GitHub v2.0.1 和 v2.0.0 都使用 `local` 构建，关闭应用调试，沿用 v1.0.0 的原构建机调试证书以支持覆盖升级。应用 ID 为 `com.voicetype.android`，2.0.1 版本代码为 3。旧版 2.0.0 和 1.0.0 版本代码分别为 2、1，不保证可以直接降级。其他构建机自动生成的证书通常不同，应用商店分发请用 `release` 并独立配置签名。开发时可用 `:app:assembleDebug` 和 `python tests/verify_apk.py` 构建和核对调试包。
 
-GitHub v1.0.0 和 v2.0.0 的 APK 签名证书 SHA-256 指纹均为 `db3e4d873d51a1f519718d0d70269cf69645cee40e617fd87cb44a4d191dd3fd`。每个版本文件本身的 SHA-256 另见 Release 附件。
+GitHub v1.0.0、v2.0.0 和 v2.0.1 的 APK 签名证书 SHA-256 指纹均为 `db3e4d873d51a1f519718d0d70269cf69645cee40e617fd87cb44a4d191dd3fd`。每个版本文件本身的 SHA-256 另见 Release 附件。
 
 项目的 JVM 测试任务为 `:app:testDebugUnitTest`，覆盖两种构建共用的业务源码。校验脚本会检查合并清单、后台服务与备份规则，再比较 APK 内的 DEX 与本次编译结果。若出现差异，可在 `android` 目录运行 `.\gradlew.bat :app:assembleLocal --rerun-tasks --no-build-cache` 后重新校验。
 

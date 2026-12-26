@@ -115,17 +115,20 @@ class HoldHotkeyListener:
         on_press: Callable[[], None],
         on_release: Callable[[], None],
         suppress_hotkey: bool = True,
+        on_prepare: Callable[[], None] | None = None,
     ) -> None:
         self._hotkey_spec = hotkey
         self._vk_groups = parse_hotkey_spec(hotkey)
         self._suppress_hotkey = bool(suppress_hotkey) and len(self._vk_groups) == 1
         self._on_press = on_press
         self._on_release = on_release
+        self._on_prepare = on_prepare
 
         self._lock = threading.Lock()
         self._pressed_vks: set[int] = set()
         self._is_active: bool = False
         self._running: bool = False
+        self._queued_presses = 0
 
         self._event_queue: queue.Queue[str | None] = queue.Queue()
         self._dispatch_thread: threading.Thread | None = None
@@ -144,6 +147,7 @@ class HoldHotkeyListener:
             self._pressed_vks.clear()
             self._is_active = False
 
+        self.request_prepare()
         self._dispatch_thread = threading.Thread(
             target=self._dispatch_loop,
             name="HotkeyDispatcher",
@@ -198,6 +202,19 @@ class HoldHotkeyListener:
             self._suppress_hotkey = bool(suppress_hotkey) and len(new_groups) == 1
         logger.info("快捷键已更新为: %s (suppress=%s)", hotkey, self._suppress_hotkey)
 
+    def request_prepare(self) -> None:
+        # Preparation and capture start must share a worker. No driver calls
+        # on the keyboard hook or the Tk thread.
+        with self._lock:
+            if self._running and self._on_prepare is not None:
+                self._event_queue.put("prepare")
+
+    def current_press_held(self) -> bool:
+        """True only while the dispatched press still owns this hold."""
+        with self._lock:
+            # A slow driver may have seen release + a new press by now.
+            return self._running and self._is_active and not self._queued_presses
+
     def _is_combo_satisfied(self) -> bool:
         return all(bool(self._pressed_vks & group) for group in self._vk_groups)
 
@@ -223,6 +240,7 @@ class HoldHotkeyListener:
                 self._pressed_vks.add(vk_code)
                 if not self._is_active and self._is_combo_satisfied():
                     self._is_active = True
+                    self._queued_presses += 1
                     self._event_queue.put("press")
             elif is_up:
                 self._pressed_vks.discard(vk_code)
@@ -246,8 +264,16 @@ class HoldHotkeyListener:
                 break
             try:
                 if event == "press":
+                    with self._lock:
+                        self._queued_presses -= 1
                     self._on_press()
                 elif event == "release":
-                    self._on_release()
+                    try:
+                        self._on_release()
+                    finally:
+                        self.request_prepare()
+                elif event == "prepare" and self._on_prepare is not None:
+                    if self._running:
+                        self._on_prepare()
             except Exception:
                 logger.exception("处理快捷键事件 '%s' 时发生未捕获异常", event)

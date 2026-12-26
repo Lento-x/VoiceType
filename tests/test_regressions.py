@@ -579,6 +579,27 @@ class ContextAndDeliveryTest(TemporaryProject):
         app._transcription_worker(self.wav, "", None, 17)
         paste.assert_not_called()
 
+    @patch("main.foreground_window", return_value=888)
+    @patch("main.focused_control", return_value=889)
+    def test_recording_precedes_sound_ui_and_context(self, focus, foreground):
+        app = self.app()
+        app._busy_transcribing = False
+        app._capture_number = 0
+        app.hotkey_listener = MagicMock()
+        app.hotkey_listener.current_press_held.return_value = True
+        app.recorder = MagicMock()
+        app.recorder.is_recording = False
+        log = []
+        app.recorder.start.side_effect = lambda **_: log.append("record") or True
+        app.sound.play_start.side_effect = lambda: log.append("cue")
+        app.capsule.show_listening.side_effect = lambda _: log.append("ui")
+        app.context_reader.capture_async.side_effect = lambda _: log.append("context") or MagicMock()
+        app._handle_hotkey_press()
+        self.assertEqual(["record", "cue", "ui", "context"], log)
+        self.assertEqual(888, app._capture_target)
+        self.assertEqual(889, app._capture_focus)
+        app._pending_ctx_future.result.assert_not_called()
+
     def test_late_timer_and_second_release_do_not_stop_next_capture(self):
         app = self.app()
         app._capture_number = 2

@@ -21,7 +21,8 @@ from provider_catalog import BUILTINS, custom_profiles
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
+DEFAULT_CUE_VOLUME = 0.20
 VALID_PROVIDERS = ("bailian", "gemini", "deepseek")
 VALID_MODES = ("smart", "verbatim")
 
@@ -54,6 +55,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "sample_rate": 16000,
         "channels": 1,
         "device": None,
+        "fast_start": True,
     },
     "ui": {
         "position": "bottom_center",
@@ -64,6 +66,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "sound_feedback": {
         "enabled": True,
+        "volume": DEFAULT_CUE_VOLUME,
         "start_freq": 880,
         "stop_freq": 660,
         "error_freq": 400,
@@ -285,6 +288,7 @@ class ConfigManager:
             data["min_duration_seconds"] = DEFAULT_CONFIG["min_duration_seconds"]
         data["context"]["max_chars"] = max(100, min(3000, int(data["context"]["max_chars"])))
         data["ui"]["opacity"] = max(0.35, min(1.0, data["ui"]["opacity"]))
+        data["sound_feedback"]["volume"] = min(1.0, data["sound_feedback"]["volume"])
         if not isinstance(data["audio"]["device"], (int, str)):
             data["audio"]["device"] = None
 

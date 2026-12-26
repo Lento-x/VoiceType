@@ -131,6 +131,7 @@ class VoiceTypeApp:
             stop_freq=int(sound_cfg.get("stop_freq", 660)),
             error_freq=int(sound_cfg.get("error_freq", 400)),
             duration_ms=int(sound_cfg.get("duration_ms", 45)),
+            volume=float(sound_cfg["volume"]),
         )
 
         ctx_cfg = self.config.context_config
@@ -149,6 +150,7 @@ class VoiceTypeApp:
             sample_rate=int(audio_cfg.get("sample_rate", 16000)),
             channels=int(audio_cfg.get("channels", 1)),
             device=audio_cfg.get("device"),
+            fast_start=bool(audio_cfg.get("fast_start", True)),
             max_duration_seconds=float(self.config.data.get("max_duration_seconds", 120)),
             on_level=self.capsule.update_level,
         )
@@ -157,6 +159,7 @@ class VoiceTypeApp:
             hotkey=str(self.config.data.get("hotkey", "alt_r")),
             on_press=self._handle_hotkey_press,
             on_release=self._handle_hotkey_release,
+            on_prepare=self.recorder.prepare,
             suppress_hotkey=bool(self.config.data.get("suppress_hotkey", True)),
         )
 
@@ -165,6 +168,7 @@ class VoiceTypeApp:
             config_manager=self.config,
             on_saved=self._reload_config,
             on_preview_capsule=lambda: self.capsule.preview_demo(**self.settings_window.draft_appearance()),
+            on_preview_sound=self.sound.preview,
             icon_image_factory=create_tray_icon_image,
         )
 
@@ -338,8 +342,10 @@ class VoiceTypeApp:
                 sample_rate=int(audio_cfg.get("sample_rate", 16000)),
                 channels=int(audio_cfg.get("channels", 1)),
                 device=audio_cfg.get("device"),
+                fast_start=bool(audio_cfg.get("fast_start", True)),
                 max_duration_seconds=float(self.config.data.get("max_duration_seconds", 120)),
             )
+            self.hotkey_listener.request_prepare()
 
             sound_cfg = self.config.data.get("sound_feedback", {})
             self.sound.update(
@@ -348,6 +354,7 @@ class VoiceTypeApp:
                 stop_freq=int(sound_cfg.get("stop_freq", 660)),
                 error_freq=int(sound_cfg.get("error_freq", 400)),
                 duration_ms=int(sound_cfg.get("duration_ms", 45)),
+                volume=float(sound_cfg["volume"]),
             )
 
             ui_cfg = self.config.data.get("ui", {})
@@ -376,7 +383,8 @@ class VoiceTypeApp:
 
     def _handle_hotkey_press(self) -> None:
         with self._capture_lock:
-            self._begin_capture()
+            if self.hotkey_listener.current_press_held():
+                self._begin_capture()
 
     def _begin_capture(self) -> None:
         with self._state_lock:
@@ -389,7 +397,10 @@ class VoiceTypeApp:
             number = self._capture_number
             self._capture_target = foreground_window()
             self._capture_focus = focused_control(self._capture_target)
-            started = self.recorder.start(on_max_duration=lambda: self._handle_hotkey_release(number))
+            started = self.recorder.start(
+                on_max_duration=lambda: self._handle_hotkey_release(number),
+                still_requested=self.hotkey_listener.current_press_held,
+            )
         except Exception as exc:
             logger.error("启动录音失败: %s", exc)
             self.sound.play_error()
@@ -454,6 +465,7 @@ class VoiceTypeApp:
                 self.tray.notify(f"保存录音失败：{result.error}")
             return
 
+        self.sound.play_stop()
         # 取出刚才后台采集好的上下文（通常早已完成，最多宽限 0.15s）
         snapshot: ContextSnapshot | None = None
         context_text = ""
@@ -476,7 +488,6 @@ class VoiceTypeApp:
             self._last_focus = self._capture_focus
             self._last_wav_id = self._wav_id(result.audio_path)
 
-        self.sound.play_stop()
         self._start_transcription_task(result.audio_path, context_text, snapshot, self._capture_target,
                                        self._capture_focus, self._capture_revision)
 

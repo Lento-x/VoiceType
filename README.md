@@ -1,10 +1,17 @@
-# VoiceType 2.0.0
+# VoiceType 2.0.1
 
 在 Windows、Android 手机和平板上用语音输入文字。录音结束后，VoiceType 将音频发给你选定的服务，收到结果后尝试粘贴到原输入框。语音识别需要网络和你自己的 API 密钥。
 
-**[下载 Windows x64](https://github.com/Lento-x/VoiceType/releases/download/v2.0.0/VoiceType.exe)** · **[下载 Android 手机和平板通用 APK](https://github.com/Lento-x/VoiceType/releases/download/v2.0.0/VoiceType-Android.apk)** · [离线界面预览](https://github.com/Lento-x/VoiceType/releases/download/v2.0.0/VoiceType-Preview.html) · [版本说明和校验文件](https://github.com/Lento-x/VoiceType/releases/tag/v2.0.0)
+**[下载 Windows x64](https://github.com/Lento-x/VoiceType/releases/download/v2.0.1/VoiceType.exe)** · **[下载安卓手机和平板通用 APK](https://github.com/Lento-x/VoiceType/releases/download/v2.0.1/VoiceType-Android.apk)** · [离线界面预览](https://github.com/Lento-x/VoiceType/releases/download/v2.0.1/VoiceType-Preview.html) · [v2.0.1 发行说明与校验文件](https://github.com/Lento-x/VoiceType/releases/tag/v2.0.1)
 
-2.0.0 支持自动填入三家内置供应商的接口、获取和搜索模型，也可以新增兼容供应商。Windows 设置和 Android 界面采用统一布局风格，Android 还可在首页试说、核对无障碍连接和重试上一段录音。
+支持自动填入三家内置供应商的接口、获取和搜索模型，也可以新增兼容供应商。Android 还可在首页试说、核对无障碍连接和重试上一段录音。
+
+## 2.0.1 的录音与设置
+
+- **Windows 快速开麦** 默认开启。在“快捷键与录音”里可关闭。支持的共享设备会预先打开停止状态的输入流，按下快捷键才开始采样。设备不可用时会尝试按需打开。若切换耳机后异常，可关闭快速开麦再试。
+- **Windows 提示音** 进入“悬浮条与声音”调整“起止音量”，默认 20%。点击“试听起止音”可以先听效果，不开麦、不改变系统音量。失败提示音仍由“播放提示音”总开关控制。
+- **Android 悬浮球** 按下时准备音频设备，松手确认轻触后开始采集。拖动、长按或取消会释放准备好的设备。保留触觉反馈设置，关闭悬浮球及录音按钮的额外点击声。
+- **模型设置** 刷新提示预留固定位置，网络返回时保持输入框位置与已选模型。Windows 先打开模型页，首次切换到其他页面时再加载相应控件。
 
 <p align="center">
   <img src="assets/preview/windows.png" alt="Windows 模型与密钥设置" width="68%">
@@ -13,15 +20,17 @@
 
 ## 先用起来
 
+从上方链接下载对应的程序。自行构建时，按下方步骤可以把两个程序放入 `release/`。Windows 版运行后会在程序同目录保存个人配置和录音缓存。分享时请单独发送程序文件或使用 GitHub Release 附件，避免泄露密钥和录音。
+
 | 平台 | 第一次配置 | 日常输入 | 未自动输入时 |
 | --- | --- | --- | --- |
 | Windows 10 / 11 | 运行 `VoiceType.exe`，双击托盘图标，进入“模型与密钥” | 在输入框按住右 Alt 说话，松开后等候转写 | 从托盘选择“复制未上屏的转写”，或在网络恢复后“重试上次转写” |
 | Android 8.0 及以上 | 安装统一的 `VoiceType-Android.apk`，打开“权限”和“模型”页 | 点进输入框，点悬浮球开始，再点“结束” | 点“重试”，或从“首页 → 本地记录 → 转写备份”复制 |
 
-从 [Releases](https://github.com/Lento-x/VoiceType/releases) 选择对应的 EXE 或 APK。只想查看效果时，下载 `VoiceType-Preview.html` 后用浏览器打开即可。升级步骤、测试条件和已知限制见[使用与验收](验收记录.md)。
+下载 `VoiceType-Preview.html` 后用浏览器打开，可离线查看 39 个视图。升级步骤、测试条件和已知限制见[使用与验收](验收记录.md)。
 
 - **Windows 更新** 建议先从托盘退出旧版，保留旧程序的副本，再将新版 EXE 放到原来的程序目录。原来的 `config.yaml`、`.env` 和 `temp/` 留在原处。直接在空目录运行会使用该目录自己的配置。
-- **Android 更新** GitHub 版沿用 v1.0.0 的签名，版本代码已升至 2。请覆盖安装，升级后打开一次 VoiceType，查看无障碍是否已连接。请勿为降级而卸载或清除存储，以免丢失私有设置与转写记录。签名、后台运行、vivo / iQOO 和可选的电脑授权见 [Android 使用说明](android/README.md)。
+- **Android 更新** v2.0.1 的版本代码为 3，沿用 v2.0.0 签名。请覆盖安装，升级后打开一次 VoiceType，查看无障碍是否已连接。请勿为降级而卸载或清除存储，以免丢失私有设置与转写记录。签名、后台运行、vivo / iQOO 和可选的电脑授权见 [Android 使用说明](android/README.md)。
 
 <details>
 <summary>查看 Android 平板的双栏布局</summary>
@@ -37,10 +46,10 @@ Windows 设置窗口支持 `Ctrl+1` 至 `Ctrl+5` 切换页面、`Ctrl+S` 保存�
 | 设置页 | 可以修改的内容 |
 | --- | --- |
 | 模型与密钥 | 选择服务和模式、填写或暂时显示密钥、调整模型和高级接口参数 |
-| 快捷键与录音 | 按住说话的快捷键、录音设备、时长限制、剪贴板选项和开机自启 |
+| 快捷键与录音 | 按住说话的快捷键、录音设备、快速开麦、时长限制、剪贴板选项和开机自启 |
 | 上下文与词库 | 屏幕文字、近期转写、字数上限、隐私黑名单及个人词库 |
 | 润色提示词 | 分别调整智能润色和忠实逐字的提示，支持恢复默认 |
-| 悬浮条与声音 | 位置、不透明度、音量波形、提示音和悬浮条预览 |
+| 悬浮条与声音 | 位置、不透明度、音量波形、提示音开关、起止音量与试听、悬浮条预览 |
 
 默认按住不足 0.4 秒会丢弃。Windows 也可以在托盘右键菜单中切换服务、模式、上下文和启动设置窗口。你可以在窗口里选用 `f2`、`f8`、`ctrl_r` 等单键或 `ctrl+alt` 等组合。使用单键时可启用拦截，以减少快捷键同时触发前台应用菜单的情况。
 
@@ -99,11 +108,14 @@ python -m venv .venv
 
 ### 构建 Windows 单文件版
 
+先从托盘退出正在使用的 VoiceType。下列命令将程序写入 `release/VoiceType.exe`，构建中间文件留在 `build/`。源码运行和单文件版各自读取同目录下的配置。
+
 ```powershell
 .\.venv\Scripts\python.exe -m pip install pyinstaller
 .\.venv\Scripts\python.exe -m PyInstaller --noconsole --onefile --name VoiceType `
-  --distpath "dist\新版" --icon "assets/voicetype.ico" --version-file "assets/windows-version.txt" `
-  --add-data "config.example.yaml;." --hidden-import "pystray._win32" `
+  --distpath "release" --specpath "build" `
+  --icon "$PWD\assets\voicetype.ico" --version-file "$PWD\assets\windows-version.txt" `
+  --add-data "$PWD\config.example.yaml;." --hidden-import "pystray._win32" `
   --hidden-import "pynput.keyboard._win32" --hidden-import "pynput.mouse._win32" `
   --hidden-import "PIL._tkinter_finder" --hidden-import "comtypes.stream" `
   --collect-submodules "comtypes" --collect-all "sounddevice" `

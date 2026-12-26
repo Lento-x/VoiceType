@@ -11,6 +11,7 @@ import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -18,6 +19,7 @@ import android.util.Log
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.voicetype.android.MainActivity
+import com.voicetype.android.audio.TapPreparation
 import com.voicetype.android.audio.WavAudioRecorder
 import com.voicetype.android.data.ProviderType
 import com.voicetype.android.data.SettingsRepository
@@ -56,6 +58,8 @@ object VoiceTypeEngine {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val recorder = WavAudioRecorder()
+    private val pendingInput = TapPreparation(scope, recorder::prepareInput, { runCatching { it.release() } })
+    private val capturing get() = recorder.isRecording || pendingInput.starting
     val sessionMemory = SessionContextMemory()
 
     @Volatile
@@ -134,7 +138,9 @@ object VoiceTypeEngine {
             val ov = FloatingOverlayManager(
                 appContext = ctx,
                 fallbackA11yContextProvider = { VoiceTypeAccessibilityService.currentContextOrNull() },
-                onStartRecord = { startVoiceCapture() },
+                onPrepareRecord = { prepareTap(ctx) },
+                onDiscardTouch = pendingInput::discardTouch,
+                onStartRecord = { scope.launch { startVoiceCapture() } },
                 onStopRecord = { stopAndTranscribe() },
                 onCancelRecord = { cancelVoiceCapture() },
                 onControlsLost = { onRecordingControlsLost() },
@@ -214,6 +220,7 @@ object VoiceTypeEngine {
 
     private fun cancelWork() {
         captureSerial++
+        pendingInput.cancel()
         contextJob?.cancel()
         recordingSnapshot = null
         cachedSnapshot = cachedSnapshot?.withoutContext()
@@ -245,7 +252,7 @@ object VoiceTypeEngine {
 
         val st = ov.currentState
         // 同时检查 recorder.isRecording 与 isTranscribing，彻底封死异步状态竞态
-        if (recorder.isRecording || isTranscribing || st == CapsuleState.RECORDING || st == CapsuleState.TRANSCRIBING) {
+        if (capturing || isTranscribing || st == CapsuleState.RECORDING || st == CapsuleState.TRANSCRIBING) {
             if (anchorBounds != null && !anchorBounds.isEmpty) lastAnchorBounds = Rect(anchorBounds)
             if (imeBounds != null && !imeBounds.isEmpty) lastImeBounds = Rect(imeBounds)
             return
@@ -298,7 +305,7 @@ object VoiceTypeEngine {
         val cfg = settingsRepo?.current
         if (cfg?.keepFloatingAlwaysVisible == true) return
         val st = overlay?.currentState ?: return
-        if (recorder.isRecording || isTranscribing || st == CapsuleState.RECORDING || st == CapsuleState.TRANSCRIBING) return
+        if (capturing || isTranscribing || st == CapsuleState.RECORDING || st == CapsuleState.TRANSCRIBING) return
         hideOverlayImmediate(reason)
     }
 
@@ -312,7 +319,7 @@ object VoiceTypeEngine {
         val ov = overlay ?: return
         if (cfg.showEdgeHandle) ov.setEdgeHandleVisible(true)
         if (cfg.keepFloatingAlwaysVisible && !editingApiKey && ov.currentState == CapsuleState.HIDDEN &&
-            temporarilyDismissedKey == null && !isTranscribing && !recorder.isRecording) {
+            temporarilyDismissedKey == null && !isTranscribing && !capturing) {
             ov.showIdleNear(lastAnchorBounds, lastImeBounds)
         }
     }
@@ -322,7 +329,7 @@ object VoiceTypeEngine {
     }
 
     private fun onRecordingControlsLost() {
-        if (recorder.isRecording) {
+        if (capturing) {
             // 无独立悬浮窗且系统收回唯一的停止按钮，不能在没有操作入口时继续拾音。
             cancelVoiceCapture()
             _lastStatusNote.value = "悬浮窗连接中断，已取消录音"
@@ -340,7 +347,7 @@ object VoiceTypeEngine {
         editingApiKey = focused
         if (focused) {
             val state = overlay?.currentState
-            if (!recorder.isRecording && !isTranscribing &&
+            if (!capturing && !isTranscribing &&
                 state != CapsuleState.RECORDING && state != CapsuleState.TRANSCRIBING) {
                 hideOverlayImmediate("正在编辑接口密钥")
             }
@@ -362,7 +369,7 @@ object VoiceTypeEngine {
         val ov = overlay ?: return false
         if (editingApiKey || settingsRepo?.current?.masterEnabled != true || !ov.hasHostWindow()) return false
         mainHandler.post {
-            if (editingApiKey || settingsRepo?.current?.masterEnabled != true || isTranscribing || recorder.isRecording) return@post
+            if (editingApiKey || settingsRepo?.current?.masterEnabled != true || isTranscribing || capturing) return@post
             temporarilyDismissedKey = null
             cancelPendingHide()
             val snap = VoiceTypeAccessibilityService.inspectCurrentFocusBounds()
@@ -430,7 +437,7 @@ object VoiceTypeEngine {
     internal fun retryToHistory(clip: Clip, confirmed: VoiceTypeConfig): Boolean {
         val ctx = appCtx ?: return false
         val cfg = settingsRepo?.current ?: return false
-        if (!cfg.masterEnabled || !cfg.hasApiKey() || editingApiKey || isTranscribing || recorder.isRecording ||
+        if (!cfg.masterEnabled || !cfg.hasApiKey() || editingApiKey || isTranscribing || capturing ||
             !cfg.sameDestination(confirmed)) return false
         val file = lastRecordingFile(ctx)
         _lastClip.value = clipInfo(file)
@@ -439,13 +446,27 @@ object VoiceTypeEngine {
         return true
     }
 
-    private fun startVoiceCapture() {
+    private fun prepareTap(ctx: Context) {
+        // Optional acceleration. A transient permission query failure must not
+        // take down the accessibility service or suppress the normal click.
+        try {
+            val cfg = settingsRepo?.current ?: return
+            if (!cfg.masterEnabled || editingApiKey || !cfg.hasApiKey() || isTranscribing || capturing) return
+            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED) pendingInput.prepare()
+        } catch (e: Exception) {
+            AppDiagnostics.logError("prepareTap", e)
+        }
+    }
+
+    private suspend fun startVoiceCapture() {
+        val clickedAt = SystemClock.elapsedRealtime()
         if (editingApiKey) return
         val ctx = appCtx ?: return
         val ov = overlay ?: return
         val cfg = settingsRepo?.current ?: return
         try {
-            if (!cfg.masterEnabled || isTranscribing) return
+            if (!cfg.masterEnabled || isTranscribing || pendingInput.starting) return
             // 自愈兜底：若底层录音标志意外处于活跃态但界面不在录音态，先安全取消残留会话再重新启动，绝不死锁
             if (recorder.isRecording) {
                 if (ov.currentState == CapsuleState.RECORDING) return
@@ -471,30 +492,47 @@ object VoiceTypeEngine {
                 return
             }
 
-            vibrateClick(cfg.hapticFeedback)
-
             val expected = VoiceTypeAccessibilityService.currentInputTarget()
             recordingRevision = settingsRepo?.destinationRevision ?: -1L
             recordingSnapshot = expected
             contextJob?.cancel()
             val serial = ++captureSerial
 
-            VoiceRecordingService.updateNotificationIfRunning(ctx, "正在聆听，点击悬浮条“结束”完成输入")
-
             val hasContext = AtomicBoolean(false)
             // 先同步切换到 RECORDING 状态（杜绝并发事件覆盖回 IDLE），再启动底层麦克风采集
             ov.showRecording()
             if (!ov.recordingControlsAvailable) {
+                pendingInput.discardTouch()
+                recordingSnapshot = null
                 VoiceRecordingService.updateNotificationIfRunning(ctx)
                 ov.hide()
                 _lastStatusNote.value = "请重新授权悬浮窗或连接无障碍服务"
                 Toast.makeText(ctx, _lastStatusNote.value, Toast.LENGTH_SHORT).show()
                 return
             }
-            AppDiagnostics.log("开始录音")
-
+            val input = pendingInput.take()
+            // The window, permission or destination might have changed during
+            // a slow device open. Never start a now-unowned microphone.
+            if (serial != captureSerial || editingApiKey || !ov.recordingControlsAvailable ||
+                settingsRepo?.current?.masterEnabled != true || settingsRepo?.destinationRevision != recordingRevision ||
+                ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                runCatching { input.release() }
+                if (serial == captureSerial) cancelVoiceCapture()
+                return
+            }
+            var firstLevel = true
             val started = recorder.start(
-                onLevel = { level -> if (serial == captureSerial) ov.updateAudioLevel(level) },
+                recorder = input,
+                onLevel = { level ->
+                    if (serial == captureSerial) {
+                        if (firstLevel) {
+                            firstLevel = false
+                            val latency = SystemClock.elapsedRealtime() - clickedAt
+                            Log.d(TAG, "First audio frame after click: ${latency}ms")
+                        }
+                        ov.updateAudioLevel(level)
+                    }
+                },
                 onDurationTick = { elapsed ->
                     if (serial == captureSerial) ov.updateRecordingProgress(elapsed, hasContext.get())
                 },
@@ -508,6 +546,10 @@ object VoiceTypeEngine {
                 },
             )
             check(started) { "正在使用麦克风" }
+            val latency = SystemClock.elapsedRealtime() - clickedAt
+            vibrateClick(cfg.hapticFeedback)
+            VoiceRecordingService.updateNotificationIfRunning(ctx, "正在聆听，点击悬浮条“结束”完成输入")
+            AppDiagnostics.log("开始录音 · 启动用时 ${latency}ms")
             // 读取远端内容绝不能延迟开麦。过期、跨窗口或已关闭的读取直接丢弃。
             if (cfg.contextEnabled && expected.packageName.isNotBlank() && expected.packageName != ctx.packageName) {
                 contextJob = scope.launch {
@@ -518,8 +560,13 @@ object VoiceTypeEngine {
                     hasContext.set(snap.formatForPrompt(cfg.contextMaxChars).isNotBlank())
                 }
             }
+        } catch (_: CancellationException) {
+            // Stop, cancel, master-off and a lost control window all revoke
+            // the pending tap. Their handlers already own the next UI state.
+            return
         } catch (t: Throwable) {
             captureSerial++
+            pendingInput.cancel()
             contextJob?.cancel()
             recordingSnapshot = null
             recorder.cancel()
@@ -534,18 +581,21 @@ object VoiceTypeEngine {
         val ov = overlay ?: return
         val cfg = settingsRepo?.current ?: return
         try {
+            if (pendingInput.starting) {
+                cancelVoiceCapture()
+                return
+            }
             if (!recorder.isRecording) {
                 if (ov.currentState == CapsuleState.RECORDING) {
                     ov.showIdleNear(lastAnchorBounds, lastImeBounds, forceFromActive = true)
                 }
                 return
             }
-            vibrateClick(cfg.hapticFeedback)
-
             captureSerial++
             contextJob?.cancel()
             val outFile = lastRecordingFile(ctx)
             val res = recorder.stop(outputFile = outFile, minDurationSec = 0.4)
+            vibrateClick(cfg.hapticFeedback)
             VoiceRecordingService.updateNotificationIfRunning(ctx)
             if (!res.saved || res.file == null) {
                 recordingSnapshot = null
@@ -580,6 +630,7 @@ object VoiceTypeEngine {
 
     private fun cancelVoiceCapture() {
         captureSerial++
+        pendingInput.cancel()
         contextJob?.cancel()
         recordingSnapshot = null
         val ctx = appCtx ?: return
@@ -612,7 +663,7 @@ object VoiceTypeEngine {
         val ctx = appCtx ?: return
         val ov = overlay ?: return
         val cfg = settingsRepo?.current ?: return
-        if (!cfg.masterEnabled || isTranscribing || recorder.isRecording) return
+        if (!cfg.masterEnabled || isTranscribing || capturing) return
         val file = lastRecordingFile(ctx)
         if (_lastClip.value == null || _lastClip.value != clipInfo(file)) {
             _lastClip.value = clipInfo(file)

@@ -106,9 +106,12 @@ def rounded(canvas: tk.Canvas, x, y, w, h, r, color, border="", thickness=1):
     draw_fill(0, edge)
     if edge != color:
         draw_fill(thickness, color)
-    corners = _corners(r, color, edge, thickness)
+    key = (r, color, edge, thickness)
+    if key != getattr(canvas, "_corner_key", None):
+        # Reuse the same four Tk images during resize within this interpreter.
+        canvas._corner_images = [ImageTk.PhotoImage(piece, master=canvas) for piece in _corners(*key)]
+        canvas._corner_key = key
     points = [(i, j) for i in (x, x+w-r) for j in (y, y+h-r)]
-    canvas._corner_images = [ImageTk.PhotoImage(piece, master=canvas) for piece in corners]
     for point, photo in zip(points, canvas._corner_images):
         canvas.create_image(*point, image=photo, anchor="nw")
 
@@ -120,13 +123,18 @@ class Surface(tk.Canvas):
                          highlightthickness=0, width=1, height=1)
         self.dp, self.radius = dp, radius
         self.fill, self.border = fill, border
+        self._painted = None
         self.body = tk.Frame(self, bg=fill)
         self.body.pack(fill="both", expand=True, padx=dp(padding[0]), pady=dp(padding[1]))
         self.bind("<Configure>", self.repaint)
 
     def repaint(self, _event=None):
-        self.delete("all")
         w, h = self.winfo_width(), self.winfo_height()
+        state = w, h, self.fill, self.border
+        if state == self._painted:
+            return
+        self._painted = state
+        self.delete("all")
         inset = self.dp(1)
         rounded(self, inset, inset, w-2*inset, h-2*inset, self.dp(self.radius),
                 self.fill, self.border, inset)
@@ -141,16 +149,17 @@ class Surface(tk.Canvas):
         self.body = self.dp = None
 
 
-class OpacityScale(tk.Canvas):
+class PercentScale(tk.Canvas):
     """百分比调节。支持点按、拖动、方向键、Home / End 与 Page Up / Down。"""
 
-    def __init__(self, parent, dp, variable: tk.DoubleVar):
+    def __init__(self, parent, dp, variable: tk.DoubleVar, *, minimum=0):
         super().__init__(parent, bg=CARD, width=1, height=dp(30), bd=0, highlightthickness=0,
                          takefocus=1, cursor="hand2")
         self._margin = dp(13)
         self._radius = dp(9)
         self._line_width = dp(5)
         self._value = variable
+        self._minimum = minimum
         self.bind("<ButtonPress-1>", self._drag)
         self.bind("<B1-Motion>", self._drag)
         self.bind("<Configure>", self._redraw)
@@ -166,20 +175,20 @@ class OpacityScale(tk.Canvas):
         super().destroy()
 
     def _set(self, percent):
-        self._value.set(max(35, min(100, round(percent))) / 100)
+        self._value.set(max(self._minimum, min(100, round(percent))) / 100)
         return "break"
 
     def _drag(self, event):
         self.focus_set()
         span = max(1, self.winfo_width() - 2 * self._margin)
-        return self._set(35 + (event.x - self._margin) * 65 / span)
+        return self._set(self._minimum + (event.x - self._margin) * (100 - self._minimum) / span)
 
     def _redraw(self, *_):
         self.delete("all")
         left, right = self._margin, self.winfo_width() - self._margin
         if right <= left:
             return
-        x = left + (right - left) * (self._value.get() - .35) / .65
+        x = left + (right - left) * (self._value.get() * 100 - self._minimum) / (100 - self._minimum)
         y, r = self.winfo_height() / 2, self._radius
         self.create_line(left, y, right, y, fill=LINE, width=self._line_width, capstyle="round")
         self.create_line(left, y, x, y, fill=JADE, width=self._line_width, capstyle="round")
@@ -267,7 +276,8 @@ class Control(tk.Canvas):
             if self.selected:
                 r = dp(4)
                 self.create_oval(x-r, y-r, x+r, y+r, fill=JADE, outline="")
-            text(dp(15), y, anchor="w", text=self.title, font=font(11, True), fill=fg)
+            title = "Gemini" if self.title == "Google Gemini" and w < dp(166) else self.title
+            text(dp(15), y, anchor="w", text=title, font=font(11, True), fill=fg)
             text(dp(15), h-dp(20), anchor="w", text=self.subtitle, font=font(9),
                  fill=JADE if self.selected else SUB)
         else:

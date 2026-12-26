@@ -204,6 +204,8 @@ private class MiniWaveformView(context: Context) : View(context) {
 class FloatingOverlayManager(
     private val appContext: Context,
     private val fallbackA11yContextProvider: () -> Context?,
+    private val onPrepareRecord: () -> Unit,
+    private val onDiscardTouch: () -> Unit,
     private val onStartRecord: () -> Unit,
     private val onStopRecord: () -> Unit,
     private val onCancelRecord: () -> Unit,
@@ -400,6 +402,7 @@ class FloatingOverlayManager(
         capsuleBg = bg
 
         val root = LinearLayout(hostCtx).apply {
+            isSoundEffectsEnabled = false
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             background = bg
@@ -447,6 +450,7 @@ class FloatingOverlayManager(
             setColor(0xFF83EBC7.toInt())
         }
         val actionBtn = TextView(hostCtx).apply {
+            isSoundEffectsEnabled = false
             setTextColor(0xFF09090B.toInt())
             gravity = Gravity.CENTER
             background = actionBg
@@ -470,6 +474,7 @@ class FloatingOverlayManager(
         }
 
         val cancelBtn = TextView(hostCtx).apply {
+            isSoundEffectsEnabled = false
             text = "✕"
             setTextColor(0xCCFFFFFF.toInt())
             gravity = Gravity.CENTER
@@ -516,6 +521,7 @@ class FloatingOverlayManager(
 
         val longPressRunnable = Runnable {
             if (!dragging && state == CapsuleState.IDLE) {
+                onDiscardTouch()
                 longPressed = true
                 root.performLongClick()
             }
@@ -536,6 +542,7 @@ class FloatingOverlayManager(
                     if (state == CapsuleState.IDLE) {
                         mainHandler.removeCallbacks(longPressRunnable)
                         mainHandler.postDelayed(longPressRunnable, 520L)
+                        onPrepareRecord()
                     }
                     true
                 }
@@ -545,6 +552,7 @@ class FloatingOverlayManager(
                     val dragSlop = max(touchSlop, dp(10f))
                     if (!dragging && (abs(dx) > dragSlop || abs(dy) > dragSlop)) {
                         dragging = true
+                        onDiscardTouch()
                         mainHandler.removeCallbacks(longPressRunnable)
                     }
                     if (dragging && !longPressed) {
@@ -560,10 +568,12 @@ class FloatingOverlayManager(
                 MotionEvent.ACTION_UP -> {
                     mainHandler.removeCallbacks(longPressRunnable)
                     if (!dragging && !longPressed && downState == state) root.performClick()
+                    onDiscardTouch()
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     mainHandler.removeCallbacks(longPressRunnable)
+                    onDiscardTouch()
                     true
                 }
                 else -> false
@@ -853,6 +863,7 @@ class FloatingOverlayManager(
     }
 
     private fun detachCapsuleViewOnly() {
+        onDiscardTouch()
         idleLayoutValid = false
         attachedScreenSize = null
         pendingLongPress?.let { mainHandler.removeCallbacks(it) }

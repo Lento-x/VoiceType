@@ -86,7 +86,7 @@ def main():
     from provider_catalog import Catalog
     import tkinter as tk
 
-    out = repo / "dist" / "验收"
+    out = repo / "build" / "验收"
     out.mkdir(parents=True, exist_ok=True)
     enable_dpi_awareness()
     if sys.argv[1:] == ["--capsules"]:
@@ -111,7 +111,8 @@ def main():
             config.config_path = Path("config.yaml")
             config.data["provider"] = "deepseek"
             sw = SettingsWindow(root, config, lambda: None, on_preview_capsule=lambda: None,
-                                icon_image_factory=create_tray_icon_image, catalog_loader=None)
+                                icon_image_factory=create_tray_icon_image, catalog_loader=None,
+                                on_preview_sound=lambda _: None)
             sw.open()
             win = sw._win
             if size := os.getenv("VT_TEST_GEOMETRY"):

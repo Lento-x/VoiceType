@@ -135,7 +135,7 @@ def offline_check(binary: Path, desktop: int):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("exe", type=Path, nargs="?", default=ROOT / "dist" / "新版" / "VoiceType.exe")
+    parser.add_argument("exe", type=Path, nargs="?", default=ROOT / "release" / "VoiceType.exe")
     parser.add_argument("--archive-only", action="store_true", help="Check the binary without starting it")
     args = parser.parse_args()
     exe = args.exe.resolve()

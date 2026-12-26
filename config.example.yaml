@@ -37,6 +37,8 @@ audio:
   sample_rate: 16000
   channels: 1
   device: null
+  # 预先准备停止态的共享输入流。按键才开始采音。若耳机切换异常，可关闭。
+  fast_start: true
 
 # 悬浮状态胶囊外观设置（通过 WS_EX_NOACTIVATE 确保绝不抢夺焦点）
 ui:
@@ -49,6 +51,8 @@ ui:
 # 开始 / 结束录音轻提示音（基于 Windows 原生 winsound）
 sound_feedback:
   enabled: true
+  # 开始和结束提示音量，0 到 1。仅影响应用自己的录音提示音。
+  volume: 0.20
   start_freq: 880
   stop_freq: 660
   error_freq: 400

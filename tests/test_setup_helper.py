@@ -68,9 +68,12 @@ class SetupMenuTest(unittest.TestCase):
             (wd / "menu.cmd").write_text(body, encoding="utf-8", newline="\r\n")
             if scenario != "missing_apk":
                 (wd / "VoiceType-Android.apk").touch()
-            if scenario == "install":
+            if scenario in ("install", "release"):
                 (wd / "dist" / "新版").mkdir(parents=True)
                 (wd / "dist" / "新版" / "VoiceType-Android.apk").touch()
+            if scenario == "release":
+                (wd / "release").mkdir()
+                (wd / "release" / "VoiceType-Android.apk").touch()
             system = Path(os.environ["SystemRoot"]) / "System32"
             env = dict(os.environ, VT_TEST_PYTHON=sys.executable, SCENARIO=scenario, PATH=str(system))
             result = subprocess.run([str(system / "cmd.exe"), "/d", "/c", "menu.cmd"],
@@ -111,7 +114,14 @@ class SetupMenuTest(unittest.TestCase):
                 self.assertNotIn("RECORD_AUDIO", log)
                 self.assertNotIn(" am start", log)
 
-    def test_install_uses_local_new_build_and_explicit_serial(self):
+    def test_install_prefers_release_over_older_workspace_copies(self):
+        code, log, output = self.run_menu("release", "I")
+        self.assertEqual(0, code, output)
+        installs = [line for line in log.splitlines() if " install -r " in line]
+        self.assertEqual(1, len(installs))
+        self.assertTrue(installs[0].endswith(r"\release\VoiceType-Android.apk"), log)
+
+    def test_install_uses_legacy_build_directory_and_explicit_serial(self):
         code, log, output = self.run_menu("install", "I")
         self.assertEqual(0, code, output)
         self.assertIn(" install -r ", log)
