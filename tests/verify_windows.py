@@ -72,7 +72,7 @@ def verify_contents(binary: Path):
     sources = [ROOT / f"{name}.py" for name in (
         "clipboard_paste", "config", "context_reader", "hotkey", "main", "provider_catalog",
         "recorder", "settings_model_picker", "settings_providers", "settings_ui", "settings_widgets",
-        "startup", "ui", "input_origin",
+        "startup", "ui", "input_origin", "hotkey_keys",
     )]
     sources.extend(sorted((ROOT / "transcriber").glob("*.py")))
     for path in sources:

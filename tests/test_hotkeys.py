@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import clipboard_paste as paste
 import hotkey as hk
 from input_origin import VOICE_TYPE_INPUT
+from hotkey_keys import KEY_VK_MAP, display_hotkey, normalize_hotkey, shortcut_warning
 
 
 F8, F9 = 0x77, 0x78
@@ -29,6 +30,75 @@ def make(spec="f8", **kw):
     listener = hk.HoldHotkeyListener(spec, Mock(), Mock(), **kw)
     listener._listener = Mock()
     return listener
+
+
+class CaptureTest(unittest.TestCase):
+    def test_roundtrip_display_names_and_legacy_aliases(self):
+        for name in KEY_VK_MAP:
+            self.assertEqual(normalize_hotkey(display_hotkey(name)), name)
+        self.assertEqual(normalize_hotkey("F24 + 右 Alt + Ctrl"), "ctrl+alt_r+f24")
+        self.assertEqual(normalize_hotkey("left_shift+right_ctrl+Numpad0"), "ctrl_r+shift_l+num0")
+        self.assertEqual(normalize_hotkey("ralt"), "alt_r")
+        self.assertEqual(normalize_hotkey("cmd"), "win")
+        self.assertIn("保留", shortcut_warning("ctrl+alt+delete"))
+        self.assertIn("常用", shortcut_warning("v"))
+        self.assertFalse(shortcut_warning("F8"))
+        for invalid in ("f25", "num10", "ctrl+right_ctrl", "leftclick", "ctrl + +"):
+            with self.assertRaises(ValueError):
+                normalize_hotkey(invalid)
+
+    def test_one_chord_recorded_without_triggering_or_sticking(self):
+        listener = make()
+        listener.begin_capture(lambda: True)
+        for vk in (CTRL, SHIFT, F8, F8):
+            key(listener, vk, True)
+        self.assertEqual(listener.capture_preview(), ("ctrl+shift+f8", False, ""))
+        for vk in (SHIFT, F8, CTRL):
+            key(listener, vk, False)
+        self.assertEqual(listener.capture_preview(True), ("ctrl_l+shift_l+f8", True, ""))
+        self.assertEqual(listener.capture_preview(), ("ctrl+shift+f8", True, ""))
+        self.assertFalse(events(listener))
+        listener.end_capture()
+        for down in (True, False):
+            key(listener, F8, down)
+        self.assertEqual(events(listener), ["press", "release"])
+
+    def test_side_and_keypad_capture(self):
+        for vk, flags, expected in [(0xA5, 0, "alt_r"), (0x0D, 1, "num_enter"),
+                                    (0x0D, 0, "enter"), (0x87, 0, "f24"), (0x69, 0, "num9")]:
+            listener = make(expected)
+            listener.begin_capture(lambda: True)
+            for down in (True, False):
+                key(listener, vk, down, True, flags=flags)
+            self.assertEqual(listener.capture_preview(), (expected, True, ""))
+            listener.end_capture()
+            for down in (True, False):
+                key(listener, vk, down, True, flags=flags)
+            self.assertEqual(events(listener), ["press", "release"])
+
+    def test_cancel_while_held_or_focus_lost(self):
+        listener = make()
+        listener.begin_capture(lambda: True)
+        key(listener, F8, True)
+        listener.end_capture()
+        key(listener, F8, True)
+        key(listener, F8, False)
+        self.assertFalse(events(listener))
+        self.assertFalse(listener._retired)
+        listener.begin_capture(lambda: False)
+        key(listener, F8, True)
+        self.assertIsNone(listener.capture_preview())
+        self.assertFalse(listener._retired)
+        listener.begin_capture(lambda: True)
+        key(listener, 0x1B, True)
+        key(listener, 0x1B, False)
+        self.assertIsNone(listener.capture_preview())
+        listener.end_capture()
+        key(listener, F8, True)
+        with self.assertRaises(RuntimeError):
+            listener.begin_capture(lambda: True)
+        key(listener, F8, False)
+        self.assertEqual(events(listener), ["press", "release"])
 
 
 class KeyboardInputTest(unittest.TestCase):

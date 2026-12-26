@@ -42,6 +42,7 @@ if __name__ == "__main__":
     pyz = CArchiveReader(str(args.exe)).open_embedded_archive("PYZ.pyz")
     if not args.legacy:
         load_module(pyz, "input_origin")
+        load_module(pyz, "hotkey_keys")
     hotkey = load_module(pyz, "hotkey")
     expected = (["press", "release"], 3)
     for injected in (False, True):

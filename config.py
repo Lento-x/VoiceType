@@ -278,10 +278,9 @@ class ConfigManager:
         self._file_values = file_values
         self._loaded_digest = sha256(content).digest()
         self.data = data
-        from hotkey import parse_hotkey_spec
+        from hotkey_keys import normalize_hotkey
         try:
-            parse_hotkey_spec(data["hotkey"])
-            data["hotkey"] = data["hotkey"].strip() or DEFAULT_CONFIG["hotkey"]
+            data["hotkey"] = normalize_hotkey(data["hotkey"])
         except ValueError:
             logger.warning("快捷键格式无效，使用右 Alt")
             data["hotkey"] = DEFAULT_CONFIG["hotkey"]

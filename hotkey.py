@@ -10,6 +10,7 @@ from typing import Callable
 from pynput import keyboard
 
 from input_origin import is_own_input
+from hotkey_keys import CaptureSession, NUM_ENTER, parse_hotkey_spec
 
 logger = logging.getLogger(__name__)
 
@@ -22,85 +23,6 @@ WM_SYSKEYUP = 0x0105
 # 低级键盘钩子标志：事件由 SendInput 等程序注入
 LLKHF_INJECTED = 0x10
 LLKHF_LOWER_IL_INJECTED = 0x02
-
-# 常用键名到 Windows Virtual-Key (VK) 码映射
-# 数值支持 tuple，表示“任意一个 VK 均可匹配”（例如通用 ctrl 匹配左/右 Ctrl）
-KEY_VK_MAP: dict[str, tuple[int, ...]] = {
-    # 修饰键
-    "alt_r": (0xA5,),       # VK_RMENU
-    "right_alt": (0xA5,),
-    "ralt": (0xA5,),
-    "alt_gr": (0xA5,),
-    "alt_l": (0xA4,),       # VK_LMENU
-    "left_alt": (0xA4,),
-    "lalt": (0xA4,),
-    "alt": (0xA4, 0xA5, 0x12),
-    "ctrl_r": (0xA3,),      # VK_RCONTROL
-    "right_ctrl": (0xA3,),
-    "rctrl": (0xA3,),
-    "ctrl_l": (0xA2,),      # VK_LCONTROL
-    "left_ctrl": (0xA2,),
-    "lctrl": (0xA2,),
-    "ctrl": (0xA2, 0xA3, 0x11),
-    "shift_r": (0xA1,),     # VK_RSHIFT
-    "right_shift": (0xA1,),
-    "rshift": (0xA1,),
-    "shift_l": (0xA0,),     # VK_LSHIFT
-    "left_shift": (0xA0,),
-    "lshift": (0xA0,),
-    "shift": (0xA0, 0xA1, 0x10),
-    "win_l": (0x5B,),       # VK_LWIN
-    "win_r": (0x5C,),       # VK_RWIN
-    "win": (0x5B, 0x5C),
-    "cmd": (0x5B, 0x5C),
-    # 功能键 F1 - F12
-    **{f"f{i}": (0x6F + i,) for i in range(1, 13)},
-    # 常用特殊键
-    "caps_lock": (0x14,),
-    "capslock": (0x14,),
-    "scroll_lock": (0x91,),
-    "pause": (0x13,),
-    "insert": (0x2D,),
-    "space": (0x20,),
-    "tab": (0x09,),
-    "esc": (0x1B,),
-    "escape": (0x1B,),
-    "backspace": (0x08,),
-    "delete": (0x2E,),
-    "home": (0x24,),
-    "end": (0x23,),
-    "page_up": (0x21,),
-    "page_down": (0x22,),
-    "grave": (0xC0,),       # `~ 键
-    "backtick": (0xC0,),
-    "`": (0xC0,),
-}
-
-
-def parse_hotkey_spec(spec: str) -> list[frozenset[int]]:
-    """将快捷键字符串（如 'alt_r'、'f2'、'ctrl+alt'）解析为 VK 集合列表。"""
-    cleaned = (spec or "alt_r").strip().lower().replace(" ", "")
-    if not cleaned:
-        cleaned = "alt_r"
-
-    parts = cleaned.split("+")
-    if not all(parts):
-        raise ValueError(f"无效的快捷键配置: {spec!r}")
-
-    groups: list[frozenset[int]] = []
-    for part in parts:
-        if part in KEY_VK_MAP:
-            groups.append(frozenset(KEY_VK_MAP[part]))
-        elif len(part) == 1 and ("a" <= part <= "z" or "0" <= part <= "9"):
-            groups.append(frozenset((ord(part.upper()),)))
-        else:
-            raise ValueError(
-                f"不支持的快捷键名称: {part!r}（支持 alt_r / f2 / f8 / ctrl_r / caps_lock / ctrl+alt 等）"
-            )
-        if any(groups[-1] & previous for previous in groups[:-1]):
-            raise ValueError("组合键包含重复按键，请使用不同的按键。")
-    return groups
-
 
 class HoldHotkeyListener:
     """A hold lasts until the last matching input has been released."""
@@ -128,6 +50,7 @@ class HoldHotkeyListener:
         # Remember suppression until key-up, even across a settings change.
         self._keys: dict[tuple[int, bool], bool] = {}
         self._retired: dict[tuple[int, bool], bool] = {}
+        self._capture: CaptureSession | None = None
         self._is_active: bool = False
         self._running: bool = False
         self._queued_presses = 0
@@ -174,6 +97,7 @@ class HoldHotkeyListener:
             if not self._running:
                 return
             self._running = False
+            self._capture = None
             self._keys.clear()
             self._retired.clear()
             self._is_active = False
@@ -233,10 +157,36 @@ class HoldHotkeyListener:
                 self._queued_presses += 1
             self._event_queue.put("press" if active else "release")
 
+    def begin_capture(self, foreground: Callable[[], bool]) -> None:
+        """Divert one chord to the settings dialog without reinstalling the hook."""
+        with self._lock:
+            if self._is_active:
+                raise RuntimeError("请先松开录音快捷键，再录制新按键。")
+            self._retired.update(self._keys)
+            self._keys.clear()
+            self._capture = CaptureSession(foreground)
+
+    def capture_preview(self, sided: bool = False) -> tuple[str, bool, str] | None:
+        with self._lock:
+            if self._capture is None or self._capture.cancelled:
+                return None
+            return self._capture.preview(sided)
+
+    def end_capture(self) -> None:
+        with self._lock:
+            self._capture = None
+
     def _key_event(self, vk: int, injected: bool, down: bool) -> bool:
         key = (vk, injected)
         if key in self._retired:
+            if not down and self._capture:
+                self._capture.release(key)
             return self._retired[key] if down else self._retired.pop(key)
+        if self._capture:
+            if down and (not injected or self._allow_injected) and self._capture.press(key):
+                self._retired[key] = True
+                return True
+            return False
         if key in self._keys:
             if down:
                 return self._keys[key]
@@ -256,6 +206,8 @@ class HoldHotkeyListener:
             return True
 
         vk_code = int(getattr(data, "vkCode", 0))
+        if vk_code == 0x0D and flags & 1:
+            vk_code = NUM_ENTER
         is_down = msg in (WM_KEYDOWN, WM_SYSKEYDOWN)
         is_up = msg in (WM_KEYUP, WM_SYSKEYUP)
         if not is_down and not is_up:
