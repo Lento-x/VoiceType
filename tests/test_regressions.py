@@ -362,6 +362,31 @@ class TemporaryProject(unittest.TestCase):
 
 
 class StorageTest(TemporaryProject):
+    def test_old_profile_hotkey_defaults_preserve_unrelated_settings(self):
+        original = ("hotkey: F8\nsuppress_hotkey: false\nmax_duration_seconds: 240\n"
+                    "provider: deepseek\nproviders:\n  deepseek:\n    api_key: test-only\n"
+                    "    chat_model: model-test\nx-extra: keep\n")
+        self.cfg.write_text(original, encoding="utf-8")
+        data = self.cm.load()
+        self.assertEqual(self.cfg.read_text(encoding="utf-8"), original)
+        self.assertEqual(data["hotkey"], "f8")
+        self.assertTrue(data["allow_injected_hotkey"])
+        self.assertFalse(data["suppress_hotkey"])
+        self.assertTrue(data["suppress_mouse_hotkey"])
+        self.assertEqual(data["mouse_hotkey"], "")
+        data.update(mouse_hotkey="XBUTTON1", allow_injected_hotkey=False, hotkey="Ctrl + F24")
+        self.cm.save()
+        data = ConfigManager(self.cfg, self.env).data
+        self.assertEqual(data["hotkey"], "ctrl+f24")
+        self.assertEqual(data["mouse_hotkey"], "xbutton1")
+        self.assertFalse(data["allow_injected_hotkey"])
+        self.assertEqual(data["max_duration_seconds"], 240)
+        self.assertEqual(data["providers"]["deepseek"]["api_key"], "test-only")
+        self.assertEqual(data["providers"]["deepseek"]["chat_model"], "model-test")
+        self.assertEqual(data["x-extra"], "keep")
+        self.cfg.write_text(original + "mouse_hotkey: left\n", encoding="utf-8")
+        self.assertEqual(self.cm.load()["mouse_hotkey"], "")
+
     @patch("main.setup_logging")
     @patch("main.VoiceTypeApp")
     @patch("main.SingleInstanceLock")
@@ -539,6 +564,27 @@ class ProvidersTest(TemporaryProject):
 
 
 class ContextAndDeliveryTest(TemporaryProject):
+    def test_live_reload_applies_saved_keyboard_mouse_and_injection_policy(self):
+        from hotkey import WM_XBUTTONDOWN, WM_XBUTTONUP
+        app = self.app()
+        app.recorder = MagicMock()
+        app._rebuild_transcriber = MagicMock()
+        app._apply_context_settings = MagicMock()
+        listener = app.hotkey_listener = HoldHotkeyListener("f8", MagicMock(), MagicMock())
+        self.cm.data.update(hotkey="f9", mouse_hotkey="xbutton1", allow_injected_hotkey=False,
+                            suppress_mouse_hotkey=False)
+        self.cm.save()
+        app._reload_config()
+        self.assertEqual(listener.hotkey, "f9")
+        for vk, flags in [(0x77, 0), (0x78, 16), (0x78, 0)]:
+            for msg in (WM_KEYDOWN, WM_KEYUP):
+                listener._win32_event_filter(msg, SimpleNamespace(vkCode=vk, flags=flags))
+        for msg in (WM_XBUTTONDOWN, WM_XBUTTONUP):
+            listener._mouse_filter(msg, SimpleNamespace(mouseData=1 << 16, flags=0))
+        self.assertEqual(list(listener._event_queue.queue), ["press", "release"] * 2)
+        self.assertEqual(app._shortcut_label(), "F9 / 鼠标 4")
+        self.assertFalse(listener._suppress_mouse)
+
     def test_short_and_long_holds_through_dispatch_and_audio(self):
         # Exercise the real app callbacks and WAV policy, using synthetic samples
         # and a controlled clock. No desktop input, device, service or clipboard.

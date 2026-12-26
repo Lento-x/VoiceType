@@ -125,6 +125,13 @@ def run(exe):
                     app.update_hotkey("f8")
                     assert app._mouse_listener is None
             print("XBUTTON packets, passthrough, suppression and keyboard overlap passed")
+            app.update_hotkey("f8", mouse_hotkey="xbutton2")
+            side(2, True, True)
+            expect("down")
+            app.update_hotkey("f8")
+            expect("up")
+            side(2, False, True)
+            until(lambda: app._mouse_listener is None and len(SystemHook._HOOKS) == 1)
             for _ in range(8):
                 app.begin_capture(lambda: True, mouse=True)
                 side(1, True, True)

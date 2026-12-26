@@ -200,6 +200,18 @@ def button(listener, number, down, injected=False, tag=0):
 
 
 class MouseTest(unittest.TestCase):
+    def test_opt_out_mouse_and_disabled_button(self):
+        listener = make(mouse_hotkey="xbutton1", allow_injected_hotkey=False)
+        hook = listener._mouse_listener = Mock()
+        for down in (True, False):
+            button(listener, 1, down, True)
+        self.assertFalse(events(listener))
+        hook.suppress_event.assert_not_called()
+        for bad_name in ("left", "right", "xbutton3", "middle"):
+            with self.assertRaises(ValueError):
+                listener.update_hotkey("f9", mouse_hotkey=bad_name)
+        self.assertEqual(listener.hotkey, "f8")
+
     def test_only_selected_button_is_consumed(self):
         for n in (1, 2):
             for block in (False, True):

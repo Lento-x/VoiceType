@@ -13,7 +13,11 @@ from PIL import ImageTk
 
 from config import APP_VERSION, ConfigManager, DEFAULT_CUE_VOLUME, DEFAULT_SYSTEM_PROMPT, DEFAULT_VERBATIM_PROMPT
 from context_reader import DEFAULT_PRIVACY_BLACKLIST
-from hotkey import parse_hotkey_spec
+from hotkey_keys import (
+    MOUSE_LABELS, display_hotkey, display_shortcuts, normalize_hotkey, normalize_mouse,
+    reserved_shortcut, shortcut_warning,
+)
+from settings_hotkeys import ShortcutDialog
 from provider_catalog import BASE_URLS, fetch_catalog, normalized_base
 from settings_providers import ProviderForms
 from settings_widgets import (
@@ -87,6 +91,7 @@ class SettingsWindow:
         icon_image_factory: Callable[[str], object] | None = None,
         catalog_loader: Callable | None = fetch_catalog,
         on_preview_sound: Callable[[float], None] | None = None,
+        hotkey_listener=None,
     ) -> None:
         self._root = root
         self._config = config_manager
@@ -95,6 +100,8 @@ class SettingsWindow:
         self._on_preview_sound = on_preview_sound
         self._icon_image_factory = icon_image_factory
         self._catalog_loader = catalog_loader
+        self._hotkey_listener = hotkey_listener
+        self._shortcut_dialog: ShortcutDialog | None = None
 
         self._win: tk.Toplevel | None = None
         self._icon_photo: ImageTk.PhotoImage | None = None
@@ -124,6 +131,8 @@ class SettingsWindow:
         self._build_window()
 
     def close(self) -> None:
+        if self._shortcut_dialog:
+            self._shortcut_dialog.close()
         if self._win is not None and self._win.winfo_exists():
             self._mask_keys()
             for var, handle in self._traces:
@@ -146,6 +155,9 @@ class SettingsWindow:
         self._dirty = False
 
     def _confirm_close(self) -> None:
+        if self._shortcut_dialog:
+            self._shortcut_dialog.close()
+            return
         if self._dirty:
             choice = messagebox.askyesnocancel(
                 "尚未保存", "保存对设置的修改吗？", parent=self._win,
@@ -309,9 +321,7 @@ class SettingsWindow:
         self._label(guide, "按住说话", 9, fg=SILVER).pack(anchor="w", pady=(dp(15), dp(7)))
         badge = Surface(guide, dp, padding=(10, 4), radius=8, fill=ACTIVE, border="#465759")
         badge.pack(anchor="w")
-        hotkey = str(self._config.data["hotkey"])
-        names = {"alt_r": "右 Alt", "ctrl_r": "右 Ctrl", "caps_lock": "Caps Lock"}
-        hotkey = names.get(hotkey, hotkey.upper().replace("+", " + "))
+        hotkey = display_shortcuts(self._config.data["hotkey"], self._config.data.get("mouse_hotkey", ""))
         caption = self._label(badge.body, hotkey, 10, True, MINT)
         caption.configure(wraplength=dp(134))
         caption.pack()
@@ -362,7 +372,10 @@ class SettingsWindow:
         current = data.get("provider", "bailian")
         self._provider_var = tk.StringVar(self._win, value=current if current in self._config.provider_labels() else "bailian")
         self._mode_var = tk.StringVar(self._win, value=str(data.get("mode", "smart")))
-        self._hotkey_var = tk.StringVar(self._win, value=str(data.get("hotkey", "alt_r")))
+        self._hotkey_var = tk.StringVar(self._win, value=display_hotkey(data.get("hotkey", "alt_r")))
+        self._mouse_hotkey_var = tk.StringVar(self._win, value=MOUSE_LABELS[data.get("mouse_hotkey", "")])
+        self._suppress_mouse_var = tk.BooleanVar(self._win, value=data.get("suppress_mouse_hotkey", True))
+        self._allow_injected_var = tk.BooleanVar(self._win, value=data.get("allow_injected_hotkey", True))
         self._suppress_hotkey_var = tk.BooleanVar(self._win, value=bool(data.get("suppress_hotkey", True)))
         self._autostart_var = tk.BooleanVar(self._win, value=is_autostart_enabled())
 
@@ -561,11 +574,13 @@ class SettingsWindow:
             self._hint(parent, hint)
         return widget
 
-    def _toggle(self, parent, title, var, note=""):
+    def _toggle(self, parent, title, var, note="", *, availability=None):
         dp = self._dp
         row = tk.Frame(parent, bg=CARD)
         row.pack(fill="x", pady=dp(7))
-        flip = lambda: var.set(not var.get())
+        def flip():
+            if availability is None or availability[1]():
+                var.set(not var.get())
         button = Control(row, dp, title, flip, "switch", width=49, height=31, variable=var)
         button.pack(side="right", padx=(dp(14), 0))
         label = self._label(row, title, wrap=True)
@@ -575,6 +590,17 @@ class SettingsWindow:
         if note:
             self._label(row, note, 9, fg=SUB, wrap=True).pack(fill="x", pady=(dp(3), 0))
         self._watch(var, lambda *_: button.redraw())
+        if availability:
+            source, is_available = availability
+
+            def refresh(*_):
+                active = is_available()
+                button.configure(takefocus=int(active), cursor="hand2" if active else "arrow",
+                                 state="normal" if active else "disabled")
+                label.configure(fg=INK if active else SUB, cursor="hand2" if active else "arrow")
+                button.redraw()
+            self._watch(source, refresh)
+            refresh()
 
     def _text(self, parent, value, height=6):
         dp = self._dp
@@ -721,12 +747,50 @@ class SettingsWindow:
         if event.widget == self._win:
             self._mask_keys()
 
+    def _record_shortcut(self, mouse=False):
+        if self._shortcut_dialog:
+            return
+        if not self._hotkey_listener:
+            messagebox.showwarning("无法录制", "请在运行中的 VoiceType 里录制快捷键。", parent=self._win)
+            return
+        dialog = self._shortcut_dialog = ShortcutDialog(self, mouse)
+        try:
+            dialog.open()
+        except Exception as exc:
+            dialog.close()
+            messagebox.showerror("无法录制快捷键", str(exc), parent=self._win)
+
     def _build_input_page(self, parent):
-        panel = self._panel(parent, "按住说话", "选择预设，或输入组合键，如 ctrl+alt。按下开始录音，松开后转写。")
-        self._field(panel, "全局快捷键", self._hotkey_var, choices=_HOTKEY_PRESETS)
-        self._toggle(panel, "拦截单键快捷键", self._suppress_hotkey_var, "避免触发原有按键功能。组合键仍交给系统处理。")
-        self._toggle(panel, "登录 Windows 时启动", self._autostart_var)
+        panel = self._panel(parent, "按住说话", "按下开始录音，松开结束。可以同时设置一个键盘快捷键和一个鼠标侧键。")
+        keyboard = self._field(panel, "键盘快捷键", self._hotkey_var,
+                               choices=[display_hotkey(name) for name in _HOTKEY_PRESETS])
+        Control(keyboard.master, self._dp, "录制快捷键", self._record_shortcut, "link",
+                width=102, height=38).grid(row=0, column=2, padx=(self._dp(6), 0))
+        hint = self._hint(panel, "")
+
+        def explain(*_):
+            try:
+                warning = shortcut_warning(self._hotkey_var.get())
+            except ValueError:
+                warning = ""
+            hint.configure(text=warning or "可直接输入 F1–F24、Ctrl + Shift + F8 等，或点击录制。",
+                           fg="#96500E" if warning else SUB)
+        self._watch(self._hotkey_var, explain)
+        explain()
+        self._toggle(panel, "拦截单键快捷键的原始功能", self._suppress_hotkey_var,
+                     availability=(self._hotkey_var, lambda: "+" not in self._hotkey_var.get()))
+        self._toggle(panel, "允许第三方软件模拟的录音快捷键", self._allow_injected_var,
+                     "开启后，XMBC 等软件模拟的匹配按键也能启动麦克风。VoiceType 自身的粘贴始终忽略。")
+        tk.Frame(panel, bg=LINE, height=self._dp(1)).pack(fill="x", pady=self._dp(10))
+        mouse = self._field(panel, "鼠标侧键", self._mouse_hotkey_var,
+                            choices=list(MOUSE_LABELS.values()), readonly=True)
+        Control(mouse.master, self._dp, "录制侧键", lambda: self._record_shortcut(True), "link",
+                width=102, height=38).grid(row=0, column=2, padx=(self._dp(6), 0))
+        self._toggle(panel, "拦截所选侧键的后退或前进功能", self._suppress_mouse_var,
+                     "未设置时不监听鼠标。若已用 XMBC 把侧键映射为键盘快捷键，请勿重复绑定。",
+                     availability=(self._mouse_hotkey_var, lambda: self._mouse_hotkey_var.get() != MOUSE_LABELS[""]))
         audio = self._panel(parent, "录音")
+        self._toggle(audio, "登录 Windows 时启动", self._autostart_var)
         self._field(audio, "麦克风", self._device_var, choices=[d[0] for d in self._device_choices])
         self._toggle(audio, "快速开麦", self._fast_start_var,
                      "预先准备麦克风，按下快捷键才开始采音。若耳机切换异常，可关闭。")
@@ -873,13 +937,22 @@ class SettingsWindow:
         messagebox.showerror("请检查设置", reason, parent=self._win)
 
     def _save_and_apply(self):
+        if self._shortcut_dialog:
+            return
         hotkey_str = self._hotkey_var.get().strip().lower()
         if not hotkey_str:
             return self._invalid("input", self._hotkey_var, "请填写按住说话的快捷键。")
         try:
-            parse_hotkey_spec(hotkey_str)
+            hotkey_str = normalize_hotkey(hotkey_str)
+            if hotkey_str != self._initial["hotkey"] and reserved_shortcut(hotkey_str):
+                return self._invalid("input", self._hotkey_var, shortcut_warning(hotkey_str))
         except ValueError as exc:
             return self._invalid("input", self._hotkey_var, str(exc))
+
+        try:
+            mouse_hotkey = normalize_mouse(self._mouse_hotkey_var.get())
+        except ValueError as exc:
+            return self._invalid("input", self._mouse_hotkey_var, str(exc))
 
         values = []
         for page, var, parse, low, high, reason in (
@@ -932,6 +1005,9 @@ class SettingsWindow:
         data["mode"] = self._mode_var.get()
         data["hotkey"] = hotkey_str
         data["suppress_hotkey"] = bool(self._suppress_hotkey_var.get())
+        data["allow_injected_hotkey"] = self._allow_injected_var.get()
+        data["mouse_hotkey"] = mouse_hotkey
+        data["suppress_mouse_hotkey"] = self._suppress_mouse_var.get()
         data["min_duration_seconds"] = min_dur
         data["max_duration_seconds"] = max_dur
         data["clipboard_restore_delay"] = restore_delay

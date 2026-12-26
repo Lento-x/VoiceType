@@ -286,8 +286,10 @@ class Control(tk.Canvas):
     def _switch(self, w, h):
         dp = self.dp
         enabled = self.variable.get()
+        disabled = self.cget("state") == "disabled"
         if self.focused:
             self.create_rectangle(1, 1, w-2, h-2, outline=JADE, width=dp(1))
-        rounded(self, dp(4), dp(4), w-dp(8), h-dp(8), h/2, JADE if enabled else "#859599")
+        color = LINE if disabled else (JADE if enabled else "#859599")
+        rounded(self, dp(4), dp(4), w-dp(8), h-dp(8), h/2, color)
         x, r = (w-h/2 if enabled else h/2), h/2-dp(7)
         self.create_oval(x-r, h/2-r, x+r, h/2+r, fill=CARD, outline="")

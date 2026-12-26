@@ -2,6 +2,8 @@
 
 在 Windows、Android 手机和平板上用语音输入文字。录音结束后，VoiceType 将音频发给你选定的服务，收到结果后尝试粘贴到原输入框。语音识别需要网络和你自己的 API 密钥。
 
+> 本地 Windows 测试版新增快捷键录制、XMBC 模拟输入和原生鼠标侧键支持。请查看[快捷键试用指南](docs/Windows快捷键.md)。下方公开的 2.0.2 下载仍为原正式版。
+
 **[下载 Windows x64](https://github.com/Lento-x/VoiceType/releases/download/v2.0.2/VoiceType.exe)** · **[下载安卓手机和平板通用 APK](https://github.com/Lento-x/VoiceType/releases/download/v2.0.2/VoiceType-Android.apk)** · [离线界面预览](https://github.com/Lento-x/VoiceType/releases/download/v2.0.2/VoiceType-Preview.html) · [v2.0.2 发行说明与校验文件](https://github.com/Lento-x/VoiceType/releases/tag/v2.0.2)
 
 支持自动填入三家内置供应商的接口、获取和搜索模型，也可以新增兼容供应商。Android 还可在首页试说、核对无障碍连接和重试上一段录音。

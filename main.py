@@ -16,6 +16,7 @@ from clipboard_paste import focused_control, foreground_window, paste_text_safel
 from config import ConfigManager, get_app_dir
 from context_reader import ContextReader, ContextSnapshot
 from hotkey import HoldHotkeyListener
+from hotkey_keys import display_shortcuts
 from recorder import AudioRecorder
 from settings_ui import SettingsWindow
 from startup import is_autostart_enabled, set_autostart
@@ -170,6 +171,7 @@ class VoiceTypeApp:
             root=self.capsule.root,
             config_manager=self.config,
             on_saved=self._reload_config,
+            hotkey_listener=self.hotkey_listener,
             on_preview_capsule=lambda: self.capsule.preview_demo(**self.settings_window.draft_appearance()),
             on_preview_sound=self.sound.preview,
             icon_image_factory=create_tray_icon_image,
@@ -179,7 +181,7 @@ class VoiceTypeApp:
             get_provider=lambda: self.config.provider,
             get_provider_labels=self.config.provider_labels,
             get_mode=lambda: self.config.mode,
-            get_hotkey=lambda: str(self.config.data.get("hotkey", "alt_r")),
+            get_hotkey=self._shortcut_label,
             has_cached_audio=self._has_cached_audio,
             on_open_settings=self._open_settings_window,
             on_switch_provider=lambda value: self._queue_setting_change(self._switch_provider, value),
@@ -199,6 +201,9 @@ class VoiceTypeApp:
         self._rebuild_transcriber()
 
     # ---- 后端与配置管理 ----
+
+    def _shortcut_label(self) -> str:
+        return display_shortcuts(self.config.data["hotkey"], self.config.data.get("mouse_hotkey", ""))
 
     def _queue_setting_change(self, change, *args) -> None:
         # 托盘和设置窗口在同一线程提交配置，不能同时替换同一个文件。
@@ -379,7 +384,7 @@ class VoiceTypeApp:
             self.tray.refresh_menu()
             self.tray.notify(
                 f"设置已生效：{self.config.provider_labels().get(self.config.provider, self.config.provider)} · "
-                f"{MODE_LABELS.get(self.config.mode, self.config.mode)} | 快捷键 {self.config.data.get('hotkey')}"
+                f"{MODE_LABELS.get(self.config.mode, self.config.mode)} | 快捷键 {self._shortcut_label()}"
             )
         except Exception as exc:
             logger.exception("重新加载配置失败")

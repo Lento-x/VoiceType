@@ -100,20 +100,34 @@ def display_hotkey(spec: str) -> str:
     return " + ".join(_LABELS[t] for t in normalize_hotkey(spec).split("+"))
 
 
+def display_shortcuts(keyboard: str, mouse: str) -> str:
+    label = display_hotkey(keyboard)
+    return f"{label} / 鼠标 {3 - MOUSE_CODES[mouse]}" if mouse else label
+
+
 def _generic(token: str) -> str:
     name = token.split("_")[0]
     return name if name in MODIFIERS else token
 
 
+def reserved_shortcut(spec: str) -> bool:
+    chord = {_generic(t) for t in normalize_hotkey(spec).split("+")}
+    return {"ctrl", "alt", "delete"} <= chord or {"win", "l"} <= chord
+
+
 def shortcut_warning(spec: str) -> str:
     parts = normalize_hotkey(spec).split("+")
     chord = {_generic(t) for t in parts}
-    if {"ctrl", "alt", "delete"} <= chord or {"win", "l"} <= chord:
+    if reserved_shortcut(spec):
         return "Windows 保留此组合，无法可靠监听或拦截。请换一个快捷键。"
     if "win" in chord or chord in ({"alt", "tab"}, {"alt", "f4"}, {"ctrl", "shift", "esc"}):
         return "系统可能优先处理此快捷键，无法保证拦截或接收到松开事件。"
-    if chord & {"pause", "print_screen", "num_lock", "caps_lock", "scroll_lock"}:
-        return "锁定键可能切换状态。部分键盘无法报告 Pause 或截屏键的完整按下和松开。"
+    if chord & {"pause", "print_screen"}:
+        return "部分键盘无法报告 Pause 或截屏键的完整按下和松开，建议优先选用功能键。"
+    if chord & {"num_lock", "caps_lock", "scroll_lock"}:
+        return "锁定键还可能切换大小写、数字输入或滚动状态。建议使用单键并开启拦截。"
+    if any(name.startswith("num") for name in parts):
+        return "使用小键盘数字时请开启 Num Lock。关闭后部分按键会上报为导航或编辑键。"
     if len(parts) == 1 and not (parts[0].startswith("f") and parts[0][1:].isdigit()):
         return "常用单键会在打字或使用其他快捷键时启动录音，开启拦截还会禁用原按键功能。"
     if len(parts) > 1:

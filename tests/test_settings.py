@@ -10,8 +10,11 @@ import time
 import tkinter as tk
 import unittest
 from unittest.mock import Mock, patch
+from types import SimpleNamespace
 
 from config import APP_VERSION, ConfigManager
+from hotkey import HoldHotkeyListener, WM_KEYDOWN, WM_KEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP
+from hotkey_keys import MOUSE_LABELS
 from provider_catalog import AUDIO_MODES, Catalog, CatalogError
 from settings_ui import SettingsWindow, _valid_base_url
 from ui import StatusCapsule, TrayManager
@@ -77,6 +80,87 @@ class SettingsTest(unittest.TestCase):
         self.assertFalse(view._dirty)
         self.assertNotIn("env-unit-test", self.cm.config_path.read_text(encoding="utf-8"))
 
+    def test_record_confirm_undo_save_and_restart(self):
+        view = self.view
+        listener = view._hotkey_listener = HoldHotkeyListener("f8", Mock(), Mock())
+        view._select_page("input")
+        self.root.update()
+        with patch("settings_hotkeys.messagebox") as alerts:
+            view._record_shortcut()
+            self.root.update()
+            dialog = view._shortcut_dialog
+            self.assertIsNotNone(dialog, (alerts.mock_calls, self.dialog.mock_calls))
+            for msg in (WM_KEYDOWN, WM_KEYUP):
+                listener._win32_event_filter(msg, SimpleNamespace(vkCode=0x77, flags=16))
+            dialog._poll()
+            self.assertEqual(dialog.preview.cget("text"), "F8")
+            dialog.retry_button.invoke()
+            for msg in (WM_KEYDOWN, WM_KEYUP):
+                for v in (0xA3, 0xA0, 0x78):
+                    listener._win32_event_filter(msg, SimpleNamespace(vkCode=v, flags=0))
+            dialog._poll()
+            self.assertEqual(dialog.preview.cget("text"), "Ctrl + Shift + F9")
+            dialog.sided.set(True)
+            dialog.confirm_button.invoke()
+            self.assertEqual(view._hotkey_var.get(), "右 Ctrl + 左 Shift + F9")
+            view._record_shortcut(True)
+            self.root.update()
+            for msg in (WM_XBUTTONDOWN, WM_XBUTTONUP):
+                listener._mouse_filter(msg, SimpleNamespace(mouseData=2 << 16, flags=0))
+            view._shortcut_dialog._poll()
+            view._shortcut_dialog.confirm()
+            self.assertEqual(view._mouse_hotkey_var.get(), MOUSE_LABELS["xbutton2"])
+            self.assertTrue(listener._event_queue.empty())
+            self.assertTrue(view._dirty)
+            self.assertEqual(self.cm.data["mouse_hotkey"], "")
+            view._suppress_mouse_var.set(False)
+            view._allow_injected_var.set(False)
+            view._save_and_apply()
+            self.saved.assert_called_once()
+            self.assertFalse(alerts.mock_calls)
+        data = ConfigManager(self.cm.config_path, self.cm.env_path).data
+        self.assertEqual(data["hotkey"], "ctrl_r+shift_l+f9")
+        self.assertEqual(data["mouse_hotkey"], "xbutton2")
+        self.assertFalse(data["suppress_mouse_hotkey"])
+        self.assertFalse(data["allow_injected_hotkey"])
+        self.startup.assert_not_called()
+
+    def test_shortcut_capture_restores_on_cancel_timeout_failure_and_destroy(self):
+        view = self.view
+        listener = view._hotkey_listener = HoldHotkeyListener("f8", Mock(), Mock())
+        for mode in ("escape", "destroy", "timeout", "failed", "close"):
+            with self.subTest(mode=mode), patch("settings_hotkeys.messagebox") as alerts:
+                view._select_page("input")
+                self.root.update()
+                view._record_shortcut()
+                dialog = view._shortcut_dialog
+                self.assertIsNotNone(dialog)
+                if mode == "escape":
+                    for msg in (WM_KEYDOWN, WM_KEYUP):
+                        listener._win32_event_filter(msg, SimpleNamespace(vkCode=27, flags=0))
+                    dialog._poll()
+                elif mode == "timeout":
+                    dialog.deadline = 0
+                    dialog._poll()
+                elif mode == "destroy":
+                    dialog.win.destroy()
+                elif mode == "failed":
+                    with patch.object(listener, "capture_preview", side_effect=OSError("test")):
+                        dialog._poll()
+                    alerts.showerror.assert_called_once()
+                else:
+                    view.close()
+                self.assertIsNone(view._shortcut_dialog)
+                self.assertIsNone(listener._capture)
+                self.assertFalse(view._dirty)
+                for msg in (WM_KEYDOWN, WM_KEYUP):
+                    listener._win32_event_filter(msg, SimpleNamespace(vkCode=0x77, flags=0))
+                self.assertEqual(listener._event_queue.get_nowait(), "press")
+                self.assertEqual(listener._event_queue.get_nowait(), "release")
+                view.close()
+                view.open()
+                self.root.update()
+
     def test_page_switch_and_save_preserve_unplugged_device_and_tray_changes(self):
         view = self.view
         self.assertEqual(118, view._resolve_selected_device())
@@ -133,6 +217,8 @@ class SettingsTest(unittest.TestCase):
             ("_min_dur_var", "NaN", "input"),
             ("_restore_delay_var", "-3", "input"),
             ("_hotkey_var", "ctrl++x", "input"),
+            ("_hotkey_var", "Ctrl + Alt + Delete", "input"),
+            ("_hotkey_var", "Win+L", "input"),
             ("_ctx_max_chars_var", "0", "context"),
             ("_deepseek_min_chars_var", "wrong", "models"),
             ("_bailian_base_url_var", "wrong", "models"),
