@@ -21,7 +21,7 @@ from provider_catalog import BUILTINS, custom_profiles
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.0.3"
 DEFAULT_CUE_VOLUME = 0.20
 VALID_PROVIDERS = ("bailian", "gemini", "deepseek")
 VALID_MODES = ("smart", "verbatim")

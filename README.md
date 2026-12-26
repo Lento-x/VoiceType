@@ -1,14 +1,16 @@
-# VoiceType 2.0.2
+# VoiceType 2.0.3
 
 在 Windows、Android 手机和平板上用语音输入文字。录音结束后，VoiceType 将音频发给你选定的服务，收到结果后尝试粘贴到原输入框。语音识别需要网络和你自己的 API 密钥。
 
-> 本地 Windows 测试版新增快捷键录制、XMBC 模拟输入和原生鼠标侧键支持。请查看[快捷键试用指南](docs/Windows快捷键.md)。下方公开的 2.0.2 下载仍为原正式版。
+> **Windows 快捷键升级**　可录制键盘组合或直接绑定鼠标侧键。已用 XMBC 映射 F8 时，保留键盘 F8，鼠标侧键选“未设置”。[查看两种设置方式](docs/Windows快捷键.md)
 
-**[下载 Windows x64](https://github.com/Lento-x/VoiceType/releases/download/v2.0.2/VoiceType.exe)** · **[下载安卓手机和平板通用 APK](https://github.com/Lento-x/VoiceType/releases/download/v2.0.2/VoiceType-Android.apk)** · [离线界面预览](https://github.com/Lento-x/VoiceType/releases/download/v2.0.2/VoiceType-Preview.html) · [v2.0.2 发行说明与校验文件](https://github.com/Lento-x/VoiceType/releases/tag/v2.0.2)
+**[下载 Windows x64](https://github.com/Lento-x/VoiceType/releases/download/v2.0.3/VoiceType.exe)** · **[下载安卓手机和平板通用 APK](https://github.com/Lento-x/VoiceType/releases/download/v2.0.3/VoiceType-Android.apk)** · [离线界面预览](https://github.com/Lento-x/VoiceType/releases/download/v2.0.3/VoiceType-Preview.html) · [v2.0.3 发行说明与校验文件](https://github.com/Lento-x/VoiceType/releases/tag/v2.0.3)
 
 支持自动填入三家内置供应商的接口、获取和搜索模型，也可以新增兼容供应商。Android 还可在首页试说、核对无障碍连接和重试上一段录音。
 
-## 2.0.2 的转写与录音设置
+## 2.0.3 的转写与录音设置
+
+- **Windows 按住说话** 在“快捷键与录音”中选择、输入或录制键盘快捷键，可另选一个鼠标侧键。默认允许第三方软件模拟匹配的快捷键启动麦克风，可在此关闭。VoiceType 自己发送的 Ctrl+V 始终不会启动录音。
 
 - **Windows 找回转写** 先按 **Win + V** 开启系统剪贴板历史，再进入“快捷键与录音 → 自动粘贴”，取消勾选“排除剪贴板历史记录”并保存。每次转写成功后，即使切换了窗口，程序也会请求 Windows 将文字加入本机历史。
 - **Windows 快速开麦** 默认开启。在“快捷键与录音”里可关闭。支持的共享设备会预先打开停止状态的输入流，按下快捷键才开始采样。设备不可用时会尝试按需打开。若切换耳机后异常，可关闭快速开麦再试。
@@ -30,10 +32,10 @@
 | Windows 10 / 11 | 运行 `VoiceType.exe`，双击托盘图标，进入“模型与密钥” | 在输入框按住右 Alt 说话，松开后等候转写 | 已启用历史时按 Win + V，或在托盘选择“复制未上屏的转写” |
 | Android 8.0 及以上 | 安装统一的 `VoiceType-Android.apk`，打开“权限”和“模型”页 | 点进输入框，点悬浮球开始，再点“结束” | 点“重试”，或从“首页 → 本地记录 → 转写备份”复制 |
 
-下载 `VoiceType-Preview.html` 后用浏览器打开，可离线查看 40 个视图。升级步骤、测试条件和已知限制见[使用与验收](验收记录.md)。
+下载 `VoiceType-Preview.html` 后用浏览器打开，可离线查看 43 个视图。升级步骤、测试条件和已知限制见[使用与验收](验收记录.md)。
 
 - **Windows 更新** 建议先从托盘退出旧版，保留旧程序的副本，再将新版 EXE 放到原来的程序目录。原来的 `config.yaml`、`.env` 和 `temp/` 留在原处。直接在空目录运行会使用该目录自己的配置。
-- **Android 更新** v2.0.2 的版本代码为 4，沿用 v2.0.1 签名。请覆盖安装，升级后打开一次 VoiceType，查看无障碍是否已连接。请勿为降级而卸载或清除存储，以免丢失私有设置与转写记录。签名、后台运行、vivo / iQOO 和可选的电脑授权见 [Android 使用说明](android/README.md)。
+- **Android 更新** v2.0.3 的版本代码为 5，沿用 v2.0.2 签名。请覆盖安装，升级后打开一次 VoiceType，查看无障碍是否已连接。请勿为降级而卸载或清除存储，以免丢失私有设置与转写记录。签名、后台运行、vivo / iQOO 和可选的电脑授权见 [Android 使用说明](android/README.md)。
 
 <details>
 <summary>查看 Android 平板的双栏布局</summary>
@@ -49,7 +51,7 @@ Windows 设置窗口支持 `Ctrl+1` 至 `Ctrl+5` 切换页面、`Ctrl+S` 保存�
 | 设置页 | 可以修改的内容 |
 | --- | --- |
 | 模型与密钥 | 选择服务和模式、填写或暂时显示密钥、调整模型和高级接口参数 |
-| 快捷键与录音 | 按住说话的快捷键、录音设备、快速开麦、时长限制、剪贴板选项和开机自启 |
+| 快捷键与录音 | 键盘与鼠标快捷键、按键拦截、模拟输入、录音设备、快速开麦、时长限制、剪贴板选项和开机自启 |
 | 上下文与词库 | 屏幕文字、近期转写、字数上限、隐私黑名单及个人词库 |
 | 润色提示词 | 分别调整智能润色和忠实逐字的提示，支持恢复默认 |
 | 悬浮条与声音 | 位置、不透明度、音量波形、提示音开关、起止音量与试听、悬浮条预览 |

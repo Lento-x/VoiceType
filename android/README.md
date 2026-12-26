@@ -1,10 +1,10 @@
-# VoiceType Android 2.0.2
+# VoiceType Android 2.0.3
 
 手机与平板共用一个 APK。首页可查看语音输入状态、试说、控制后台连接和找回转写。窄屏使用底部导航，平板使用侧边导航，宽度足够时分成两栏。界面跟随系统深浅色、字体和显示大小。
 
 ## 安装和首次配置
 
-1. 下载 [VoiceType-Android.apk](https://github.com/Lento-x/VoiceType/releases/download/v2.0.2/VoiceType-Android.apk)，手机和平板使用同一安装包。已有旧版时优先覆盖安装，签名不一致请先核对来源。卸载会清除私有配置与备份。
+1. 下载 [VoiceType-Android.apk](https://github.com/Lento-x/VoiceType/releases/download/v2.0.3/VoiceType-Android.apk)，手机和平板使用同一安装包。已有旧版时优先覆盖安装，签名不一致请先核对来源。卸载会清除私有配置与备份。
 2. 打开应用，在“权限”页检查麦克风、无障碍服务、悬浮窗、常驻通知和电池优化白名单。点每一行可进入对应设置。请确认“VoiceType 输入框感知服务”已经**连接**，只勾选系统开关未必完成了绑定。
 3. 如果侧载应用的无障碍开关为灰色，展开“无障碍开关变灰了？”。核实安装来源可信后再按系统提示操作。系统“无障碍快捷方式”会切换服务，建议只开启无障碍服务。
 4. 在“模型”页选择内置服务或新增兼容供应商，填写 API 密钥和模型，点“保存并生效”。“已填写”只表示密钥已配置。
@@ -35,7 +35,7 @@
 
 ### 可选电脑辅助工具
 
-普通安装不需要电脑授权。Release 中的 [VoiceType-VIVO-AutoHeal.bat](https://github.com/Lento-x/VoiceType/releases/download/v2.0.2/VoiceType-VIVO-AutoHeal.bat) 对应源码中的 `一键开启VIVO无障碍永久自愈.bat`。它会申请修改系统安全设置、麦克风、通知、悬浮窗和电池白名单，可选先覆盖安装。授权范围较大，只有明确需要自动恢复并信任这台电脑和安装包时才使用。
+普通安装不需要电脑授权。Release 中的 [VoiceType-VIVO-AutoHeal.bat](https://github.com/Lento-x/VoiceType/releases/download/v2.0.3/VoiceType-VIVO-AutoHeal.bat) 对应源码中的 `一键开启VIVO无障碍永久自愈.bat`。它会申请修改系统安全设置、麦克风、通知、悬浮窗和电池白名单，可选先覆盖安装。授权范围较大，只有明确需要自动恢复并信任这台电脑和安装包时才使用。
 
 仅连接目标设备，打开 USB 调试并允许连接。运行脚本后核对型号、序列号和 APK 路径。选择 **A** 仅授权已安装的版本，**I** 先覆盖安装再授权，**Q** 退出。源码目录的脚本按 `release/`、旧版 `dist/新版/`、脚本所在目录的顺序查找 `VoiceType-Android.apk`。单独下载的脚本和 APK 请放在同一文件夹。设备数量异常或主要授权失败时脚本会中止。请回到应用确认实际连接和各项权限。操作完成后可关闭 USB 调试。
 
@@ -62,9 +62,9 @@ New-Item -ItemType Directory -Force -Path .\release | Out-Null
 Copy-Item -LiteralPath .\android\app\build\outputs\apk\local\app-local.apk -Destination .\release\VoiceType-Android.apk
 ```
 
-校验成功后，手机和平板通用的安装包会复制到 `release/VoiceType-Android.apk`，与 Windows 程序放在一起。GitHub v2.0.2、v2.0.1 和 v2.0.0 都使用 `local` 构建，关闭应用调试，沿用 v1.0.0 的原构建机调试证书以支持覆盖升级。应用 ID 为 `com.voicetype.android`，2.0.2 版本代码为 4。旧版 2.0.1、2.0.0 和 1.0.0 的版本代码分别为 3、2、1，不保证可以直接降级。其他构建机自动生成的证书通常不同，应用商店分发请用 `release` 并独立配置签名。开发时可用 `:app:assembleDebug` 和 `python tests/verify_apk.py` 构建和核对调试包。
+校验成功后，手机和平板通用的安装包会复制到 `release/VoiceType-Android.apk`，与 Windows 程序放在一起。GitHub v2.0.3、v2.0.2、v2.0.1 和 v2.0.0 都使用 `local` 构建，关闭应用调试，沿用 v1.0.0 的原构建机调试证书以支持覆盖升级。应用 ID 为 `com.voicetype.android`，2.0.3 版本代码为 5。旧版 2.0.2、2.0.1、2.0.0 和 1.0.0 的版本代码分别为 4、3、2、1，不保证可以直接降级。其他构建机自动生成的证书通常不同，应用商店分发请用 `release` 并独立配置签名。开发时可用 `:app:assembleDebug` 和 `python tests/verify_apk.py` 构建和核对调试包。
 
-GitHub v1.0.0、v2.0.0、v2.0.1 和 v2.0.2 的 APK 签名证书 SHA-256 指纹均为 `db3e4d873d51a1f519718d0d70269cf69645cee40e617fd87cb44a4d191dd3fd`。每个版本文件本身的 SHA-256 另见 Release 附件。
+GitHub v1.0.0、v2.0.0、v2.0.1、v2.0.2 和 v2.0.3 的 APK 签名证书 SHA-256 指纹均为 `db3e4d873d51a1f519718d0d70269cf69645cee40e617fd87cb44a4d191dd3fd`。每个版本文件本身的 SHA-256 另见 Release 附件。
 
 项目的 JVM 测试任务为 `:app:testDebugUnitTest`，覆盖两种构建共用的业务源码。校验脚本会检查合并清单、后台服务与备份规则，再比较 APK 内的 DEX 与本次编译结果。若出现差异，可在 `android` 目录运行 `.\gradlew.bat :app:assembleLocal --rerun-tasks --no-build-cache` 后重新校验。
 
