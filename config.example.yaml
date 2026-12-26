@@ -26,7 +26,8 @@ max_duration_seconds: 120
 # 模拟 Ctrl+V 粘贴后恢复原剪贴板内容的延迟时间（秒）
 clipboard_restore_delay: 0.3
 
-# 临时写入剪贴板时是否禁止进入 Windows 11 剪贴板历史记录（Win+V）
+# 默认排除。改为 false 后，每次成功转写都请求加入本机 Win + V 历史，包括切换窗口或未自动粘贴时。
+# 需要在 Windows 中开启剪贴板历史记录，转写内容不请求跨设备同步。
 exclude_from_clipboard_history: true
 
 # 本地临时录音缓存目录（相对于程序所在目录），用于断网/报错后通过托盘菜单重试

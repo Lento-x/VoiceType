@@ -1,13 +1,14 @@
-# VoiceType 2.0.1
+# VoiceType 2.0.2
 
 在 Windows、Android 手机和平板上用语音输入文字。录音结束后，VoiceType 将音频发给你选定的服务，收到结果后尝试粘贴到原输入框。语音识别需要网络和你自己的 API 密钥。
 
-**[下载 Windows x64](https://github.com/Lento-x/VoiceType/releases/download/v2.0.1/VoiceType.exe)** · **[下载安卓手机和平板通用 APK](https://github.com/Lento-x/VoiceType/releases/download/v2.0.1/VoiceType-Android.apk)** · [离线界面预览](https://github.com/Lento-x/VoiceType/releases/download/v2.0.1/VoiceType-Preview.html) · [v2.0.1 发行说明与校验文件](https://github.com/Lento-x/VoiceType/releases/tag/v2.0.1)
+**[下载 Windows x64](https://github.com/Lento-x/VoiceType/releases/download/v2.0.2/VoiceType.exe)** · **[下载安卓手机和平板通用 APK](https://github.com/Lento-x/VoiceType/releases/download/v2.0.2/VoiceType-Android.apk)** · [离线界面预览](https://github.com/Lento-x/VoiceType/releases/download/v2.0.2/VoiceType-Preview.html) · [v2.0.2 发行说明与校验文件](https://github.com/Lento-x/VoiceType/releases/tag/v2.0.2)
 
 支持自动填入三家内置供应商的接口、获取和搜索模型，也可以新增兼容供应商。Android 还可在首页试说、核对无障碍连接和重试上一段录音。
 
-## 2.0.1 的录音与设置
+## 2.0.2 的转写与录音设置
 
+- **Windows 找回转写** 先按 **Win + V** 开启系统剪贴板历史，再进入“快捷键与录音 → 自动粘贴”，取消勾选“排除剪贴板历史记录”并保存。每次转写成功后，即使切换了窗口，程序也会请求 Windows 将文字加入本机历史。
 - **Windows 快速开麦** 默认开启。在“快捷键与录音”里可关闭。支持的共享设备会预先打开停止状态的输入流，按下快捷键才开始采样。设备不可用时会尝试按需打开。若切换耳机后异常，可关闭快速开麦再试。
 - **Windows 提示音** 进入“悬浮条与声音”调整“起止音量”，默认 20%。点击“试听起止音”可以先听效果，不开麦、不改变系统音量。失败提示音仍由“播放提示音”总开关控制。
 - **Android 悬浮球** 按下时准备音频设备，松手确认轻触后开始采集。拖动、长按或取消会释放准备好的设备。保留触觉反馈设置，关闭悬浮球及录音按钮的额外点击声。
@@ -24,13 +25,13 @@
 
 | 平台 | 第一次配置 | 日常输入 | 未自动输入时 |
 | --- | --- | --- | --- |
-| Windows 10 / 11 | 运行 `VoiceType.exe`，双击托盘图标，进入“模型与密钥” | 在输入框按住右 Alt 说话，松开后等候转写 | 从托盘选择“复制未上屏的转写”，或在网络恢复后“重试上次转写” |
+| Windows 10 / 11 | 运行 `VoiceType.exe`，双击托盘图标，进入“模型与密钥” | 在输入框按住右 Alt 说话，松开后等候转写 | 已启用历史时按 Win + V，或在托盘选择“复制未上屏的转写” |
 | Android 8.0 及以上 | 安装统一的 `VoiceType-Android.apk`，打开“权限”和“模型”页 | 点进输入框，点悬浮球开始，再点“结束” | 点“重试”，或从“首页 → 本地记录 → 转写备份”复制 |
 
-下载 `VoiceType-Preview.html` 后用浏览器打开，可离线查看 39 个视图。升级步骤、测试条件和已知限制见[使用与验收](验收记录.md)。
+下载 `VoiceType-Preview.html` 后用浏览器打开，可离线查看 40 个视图。升级步骤、测试条件和已知限制见[使用与验收](验收记录.md)。
 
 - **Windows 更新** 建议先从托盘退出旧版，保留旧程序的副本，再将新版 EXE 放到原来的程序目录。原来的 `config.yaml`、`.env` 和 `temp/` 留在原处。直接在空目录运行会使用该目录自己的配置。
-- **Android 更新** v2.0.1 的版本代码为 3，沿用 v2.0.0 签名。请覆盖安装，升级后打开一次 VoiceType，查看无障碍是否已连接。请勿为降级而卸载或清除存储，以免丢失私有设置与转写记录。签名、后台运行、vivo / iQOO 和可选的电脑授权见 [Android 使用说明](android/README.md)。
+- **Android 更新** v2.0.2 的版本代码为 4，沿用 v2.0.1 签名。请覆盖安装，升级后打开一次 VoiceType，查看无障碍是否已连接。请勿为降级而卸载或清除存储，以免丢失私有设置与转写记录。签名、后台运行、vivo / iQOO 和可选的电脑授权见 [Android 使用说明](android/README.md)。
 
 <details>
 <summary>查看 Android 平板的双栏布局</summary>
@@ -52,6 +53,18 @@ Windows 设置窗口支持 `Ctrl+1` 至 `Ctrl+5` 切换页面、`Ctrl+S` 保存�
 | 悬浮条与声音 | 位置、不透明度、音量波形、提示音开关、起止音量与试听、悬浮条预览 |
 
 默认按住不足 0.4 秒会丢弃。Windows 也可以在托盘右键菜单中切换服务、模式、上下文和启动设置窗口。你可以在窗口里选用 `f2`、`f8`、`ctrl_r` 等单键或 `ctrl+alt` 等组合。使用单键时可启用拦截，以减少快捷键同时触发前台应用菜单的情况。
+
+### Windows 用 Win + V 找回转写
+
+默认排除剪贴板历史。若想在切换窗口、输入框变化或自动粘贴失败时找回文字，按以下步骤开启。
+
+1. 在 Windows 按 **Win + V**，如果提示未开启，先开启剪贴板历史记录。
+2. 打开 VoiceType 的“快捷键与录音 → 自动粘贴”，取消勾选“排除剪贴板历史记录”，点“保存并生效”。
+3. 转写完成后，在要输入的位置按 **Win + V** 选择文字。正常上屏、切换窗口、输入框变化或重试后没有原目标时，程序都会请求保存成功转写的文字。失去原目标时不会向新窗口发出粘贴按键。
+
+自动粘贴仍会尝试恢复原剪贴板，并保留这期间你新复制的内容。用 **Ctrl + V** 不一定能粘贴刚才的转写。VoiceType 会要求 Windows 将转写保留在本机并禁止跨设备同步。勾回“排除剪贴板历史记录”后，后续转写将再次排除，已有历史不会被删除。
+
+如果 Windows 关闭了历史记录、剪贴板一直被占用或原内容无法安全备份，历史里可能没有本次转写。未自动粘贴的文字可从右下角托盘右键菜单选择“复制未上屏的转写”。若识别失败，则用“重试上次转写”。
 
 ## 选用转写服务
 

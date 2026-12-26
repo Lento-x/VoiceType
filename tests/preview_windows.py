@@ -155,7 +155,9 @@ def main():
                         combo = manager.dropdowns[key][0][0]
                         combo.master.grid_slaves(row=0, column=2)[0].invoke()
                 root.update()
-                if option == "end":
+                if page == "input" and option == "history":
+                    sw._exclude_history_var.set(False)
+                if option in ("end", "history"):
                     sw._scroll_canvas.yview_moveto(1)
                 root.update()
                 img = print_client(manager.chooser.win if option == "search" else win)

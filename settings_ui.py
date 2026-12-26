@@ -737,7 +737,7 @@ class SettingsWindow:
         self._field(paste, "恢复延迟（秒）", self._restore_delay_var,
                     hint="粘贴后恢复原剪贴板内容。目标软件响应较慢时可适当增加延迟。")
         self._toggle(paste, "排除剪贴板历史记录", self._exclude_history_var,
-                     "请求 Windows 不将临时转写文本加入 Win + V 历史。")
+                     "取消勾选后，每次成功转写都可用 Win + V 找回，切换窗口也会保留。需开启 Windows 剪贴板历史记录。")
 
     def _build_context_page(self, parent):
         panel = self._panel(parent, "上下文纠偏", "屏幕文字、近期转写和个人词库可作为纠偏参考，随请求交给所选服务。")

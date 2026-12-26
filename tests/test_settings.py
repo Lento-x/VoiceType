@@ -222,6 +222,20 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(.12, self.cm.data["sound_feedback"]["volume"])
         self.assertFalse(self.cm.data["audio"]["fast_start"])
 
+    def test_history_opt_in_and_opt_out_survive_save_and_reload(self):
+        view = self.view
+        for exclude in (False, True):
+            view._select_page("input")
+            self.root.update()
+            self.assertEqual(view._exclude_history_var.get(), not exclude)
+            view._exclude_history_var.set(exclude)
+            view._save_and_apply()
+            self.dialog.showerror.assert_not_called()
+            self.assertIs(self.cm.load()["exclude_from_clipboard_history"], exclude)
+            view.open()
+            self.root.update()
+            self.assertEqual(view._exclude_history_var.get(), exclude)
+
     def test_models_only_save_preserves_unopened_text_pages(self):
         view = self.view
         view.close()

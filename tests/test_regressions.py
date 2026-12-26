@@ -74,6 +74,114 @@ class ClipboardTest(unittest.TestCase):
         cb.set_clipboard_text("原剪贴板", False)
         self.api.OpenClipboard.assert_called_once_with(9876)
         self.api.DestroyWindow.assert_called_once_with(9876)
+        # 模拟仅在写入端关闭时观察剪贴板的 Windows 历史服务。
+        self.history = []
+        self.policies = []
+        last_write = self.sequence
+
+        def monitor():
+            nonlocal last_write
+            if last_write == self.sequence:
+                return True
+            last_write = self.sequence
+            if cb.CF_UNICODETEXT not in self.items:
+                return True
+            if cb._CF_EXCLUDE_MONITOR in self.items:
+                return True
+            def flag(fmt):
+                return int.from_bytes(self.memory[self.items[fmt]].raw[:4], "little") if fmt in self.items else None
+            include, upload = flag(cb._CF_HISTORY), flag(cb._CF_CLOUD)
+            if include != 0:
+                self.history.append(ctypes.wstring_at(self.items[cb.CF_UNICODETEXT]))
+                self.policies.append((include, upload))
+            return True
+        self.api.CloseClipboard.side_effect = monitor
+
+    def test_history_even_after_switch_and_on_empty_retry_target(self):
+        cb._set_format_bytes(cb.CF_DIB, b"pixels")
+        for target in (29, 0):
+            with self.subTest(target=target):
+                text = f"切走了 {target}，仍可取回 🎙️"
+                self.assertFalse(cb.paste_text_safely(text, 0, False, target_hwnd=target))
+                self.assertEqual(self.history[-1], text)
+                self.assertEqual(self.policies[-1], (1, 0))
+                self.assertEqual(cb.get_clipboard_text(), "原剪贴板")
+                self.assertEqual(cb.backup_clipboard()[cb.CF_DIB], b"pixels")
+                self.assertGreater(self.sleep.call_args.args[0], .2)
+        self.assertEqual(len(self.history), 2)
+        self.api.SendInput.assert_not_called()
+
+    def test_history_once_on_success_and_even_if_paste_key_is_rejected(self):
+        self.assertTrue(cb.paste_text_safely("正常转写", 0, False, target_hwnd=17))
+        self.api.SendInput.assert_called_once()
+        self.assertEqual(self.history, ["正常转写"])
+        self.assertGreater(self.sleep.call_args.args[0], .2)
+        self.api.SendInput.return_value = 0
+        self.assertFalse(cb.paste_text_safely("按键失败", 0, False, target_hwnd=17))
+        self.assertEqual(self.history, ["正常转写", "按键失败"])
+        self.assertEqual(self.policies, [(1, 0), (1, 0)])
+        self.assertEqual(cb.get_clipboard_text(), "原剪贴板")
+
+    def test_history_keeps_user_copy_and_never_sends_to_changed_focus(self):
+        with patch.object(cb, "focused_control", side_effect=[7, 7, 7, 8]):
+            self.assertFalse(cb.paste_text_safely("换到别的输入框", 0, False, target_hwnd=17, target_focus=7))
+        self.sleep.side_effect = lambda _: cb.set_clipboard_text("用户新复制的内容", False)
+        self.assertFalse(cb.paste_text_safely("只进历史", 0, False, target_hwnd=0))
+        self.api.SendInput.assert_not_called()
+        self.assertEqual(cb.get_clipboard_text(), "用户新复制的内容")
+        self.assertEqual(self.history, ["换到别的输入框", "只进历史", "用户新复制的内容"])
+
+    def test_history_when_keys_held_or_focus_changes_in_backup(self):
+        with patch.object(cb, "_modifiers_released", return_value=False):
+            self.assertFalse(cb.paste_text_safely("组合键占用", exclude_from_history=False, target_hwnd=17))
+        self.api.GetForegroundWindow.side_effect = [17, 17, 18]
+        self.assertFalse(cb.paste_text_safely("刚切窗口", exclude_from_history=False, target_hwnd=17))
+        self.assertEqual(self.history, ["组合键占用", "刚切窗口"])
+        self.api.SendInput.assert_not_called()
+
+    def test_history_opt_out_and_cancellation(self):
+        self.assertTrue(cb.paste_text_safely("排除历史", target_hwnd=17))
+        self.api.SendInput.assert_called_once()
+        self.api.OpenClipboard.reset_mock()
+        self.assertFalse(cb.paste_text_safely("排除并已切换", target_hwnd=0))
+        self.assertFalse(cb.paste_text_safely("", exclude_from_history=False, target_hwnd=17))
+        self.assertFalse(cb.paste_text_safely("退出时取消", exclude_from_history=False, cancelled=lambda: True))
+        self.api.OpenClipboard.assert_not_called()
+        self.assertNotIn("排除历史", self.history)
+        self.assertNotIn("排除并已切换", self.history)
+
+    def test_history_retries_brief_contention_without_overwriting_unsupported_clipboard(self):
+        self.api.OpenClipboard.side_effect = [False] * 15 + [True, True, True]
+        self.assertFalse(cb.paste_text_safely("稍后可用", exclude_from_history=False, target_hwnd=0))
+        self.assertEqual(self.history, ["稍后可用"])
+        self.assertEqual(cb.get_clipboard_text(), "原剪贴板")
+        self.api.OpenClipboard.side_effect = None
+        self.items.clear()
+        self.items[4444] = 999
+        with self.assertRaises(OSError):
+            cb.paste_text_safely("不能安全备份", exclude_from_history=False, target_hwnd=0)
+        self.assertEqual(self.items, {4444: 999})
+        self.api.SendInput.assert_not_called()
+
+    def test_history_flag_failure_rolls_back_and_does_not_publish_private_text(self):
+        write = self.api.SetClipboardData.side_effect
+        for exclude in (False, True):
+            failed = False
+
+            def fail_once(fmt, handle):
+                nonlocal failed
+                if not failed and fmt == cb._CF_HISTORY:
+                    failed = True
+                    return 0
+                return write(fmt, handle)
+
+            self.api.SetClipboardData.side_effect = fail_once
+            with self.assertRaises(OSError):
+                cb.paste_text_safely("不可公开", exclude_from_history=exclude, target_hwnd=17)
+            self.assertEqual(cb.get_clipboard_text(), "原剪贴板")
+            self.assertEqual(cb.backup_clipboard()[cb._CF_CLOUD], bytes(4))
+        self.assertNotIn("不可公开", self.history)
+        self.api.SendInput.assert_not_called()
 
     def test_restore_text_and_rich_data(self):
         cb._set_format_bytes(cb.CF_DIB, b"test-pixels")
@@ -220,7 +328,7 @@ class NativeClipboardMemoryTest(unittest.TestCase):
             sentinel = "中文与扩展字符 𠮷 🎙️\r\n第二行"
             cb.set_clipboard_text(sentinel)
             before = cb.backup_clipboard()
-            self.assertIn(cb._CF_EXCLUDE_HISTORY, before)
+            self.assertIn(cb._CF_HISTORY, before)
             self.assertIn(cb._CF_EXCLUDE_MONITOR, before)
             self.assertTrue(before[cb.CF_UNICODETEXT].startswith(sentinel.encode("utf-16-le") + bytes(2)))
             token = bytes(range(16))
@@ -232,6 +340,12 @@ class NativeClipboardMemoryTest(unittest.TestCase):
             cb.restore_clipboard(before)
             self.assertEqual(cb.get_clipboard_text(), sentinel)
             self.assertNotIn(cb._CF_TRANSIENT, slots)
+            cb.set_clipboard_text("本机历史 🎙", exclude_from_history=False)
+            opted_in = cb.backup_clipboard()
+            self.assertEqual(opted_in[cb._CF_HISTORY][:4], b"\x01\x00\x00\x00")
+            self.assertEqual(opted_in[cb._CF_CLOUD][:4], bytes(4))
+            self.assertNotIn(cb._CF_EXCLUDE_MONITOR, slots)
+            self.assertEqual(cb.get_clipboard_text(), "本机历史 🎙")
             self.assertFalse(owners)
 
 
@@ -570,6 +684,56 @@ class ContextAndDeliveryTest(TemporaryProject):
         self.assertEqual(app._pending_text, "敏感文字")
         app._copy_pending()
         copy_text.assert_called_once_with("敏感文字", True)
+        self.assertFalse(app._pending_text)
+
+    @patch("main.set_clipboard_text")
+    @patch("main.paste_text_safely", return_value=False)
+    def test_history_reaches_delivery_when_uia_rejects_target_or_raises(self, paste, copy_text):
+        for error in (None, OSError("控件已销毁")):
+            app = self.app()
+            app.config.data["exclude_from_clipboard_history"] = False
+            app.context_reader.matches_capture.return_value = False
+            app.context_reader.matches_capture.side_effect = error
+            app._transcription_worker(self.wav, "", ContextSnapshot(focus_id=(9,)), 111, 222)
+            paste.assert_called_once()
+            kwargs = paste.call_args.kwargs
+            self.assertEqual((kwargs["target_hwnd"], kwargs["target_focus"]), (0, 0))
+            self.assertFalse(kwargs["exclude_from_history"])
+            self.assertEqual(kwargs["text"], "敏感文字")
+            self.assertEqual(app._pending_text, "敏感文字")
+            self.assertIn("Win + V", app.tray.notify.call_args.args[0])
+            app.context_reader.record_transcription.assert_not_called()
+            copy_text.assert_not_called()
+            paste.reset_mock()
+
+    @patch("main.paste_text_safely", return_value=True)
+    def test_history_in_normal_transcription_and_no_empty_or_failed_result(self, paste):
+        app = self.app()
+        app.config.data["exclude_from_clipboard_history"] = False
+        app.context_reader.matches_capture.return_value = True
+        app._transcriber.transcribe.side_effect = ["成功", "", TranscriptionError("离线")]
+        for _ in range(3):
+            app._transcription_worker(self.wav, "", None, 111, 222)
+        paste.assert_called_once()
+        self.assertEqual(paste.call_args.kwargs["target_hwnd"], 111)
+        self.assertEqual(paste.call_args.kwargs["target_focus"], 222)
+        self.assertFalse(paste.call_args.kwargs["exclude_from_history"])
+        self.assertEqual(paste.call_args.kwargs["text"], "成功")
+        app.context_reader.record_transcription.assert_called_once_with(None, "成功")
+        self.assertFalse(app._pending_text)
+
+    @patch("main.set_clipboard_text")
+    @patch("main.paste_text_safely", side_effect=OSError("锁定"))
+    def test_history_clipboard_error_keeps_manual_recovery(self, paste, copy_text):
+        app = self.app()
+        app.config.data["exclude_from_clipboard_history"] = False
+        app.context_reader.matches_capture.return_value = False
+        app._transcription_worker(self.wav, "", None, 0)
+        self.assertEqual(app._pending_text, "敏感文字")
+        self.assertNotIn("Win + V", app.tray.notify.call_args.args[0])
+        self.assertIn("复制未上屏的转写", app.tray.notify.call_args.args[0])
+        app._copy_pending()
+        copy_text.assert_called_once_with("敏感文字", False)
         self.assertFalse(app._pending_text)
 
     @patch("main.paste_text_safely")

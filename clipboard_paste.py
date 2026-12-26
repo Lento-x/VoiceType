@@ -171,11 +171,16 @@ def _register_format(name: str) -> int:
     return int(user32.RegisterClipboardFormatW(name))
 
 
-# Windows 11 剪贴板历史屏蔽标记格式
-_CF_EXCLUDE_HISTORY = _register_format("CanIncludeInClipboardHistory")
+# Win + V 和跨设备同步是两个独立的选项。Monitor 标记只要存在就会屏蔽两者。
+_CF_HISTORY = _register_format("CanIncludeInClipboardHistory")
+_CF_CLOUD = _register_format("CanUploadToCloudClipboard")
 _CF_EXCLUDE_MONITOR = _register_format("ExcludeClipboardContentFromMonitorProcessing")
 _CF_TRANSIENT = _register_format("VoiceType.TemporaryPaste")
 _SAFE_REGISTERED_FORMATS = {_register_format(name) for name in _SAFE_REGISTERED_FORMAT_NAMES}
+_POLICY_FORMATS = {_CF_HISTORY, _CF_CLOUD, _CF_EXCLUDE_MONITOR}
+# 剪贴板服务在 CloseClipboard 之后异步读取。即使未发按键或恢复延迟设为零，
+# 也给系统留出读取时间。此等待只发生在写入之后，不推迟自动粘贴。
+_HISTORY_READ_WINDOW = 0.35
 
 
 class _ClipboardContext:
@@ -234,7 +239,7 @@ def _set_format_bytes(fmt: int, data: bytes) -> bool:
 
 def _backup_open_clipboard(strict: bool = False) -> dict[int, bytes]:
     snapshot: dict[int, bytes] = {}
-    allowed = _SAFE_STANDARD_FORMATS | _SAFE_REGISTERED_FORMATS | {_CF_EXCLUDE_HISTORY, _CF_EXCLUDE_MONITOR}
+    allowed = _SAFE_STANDARD_FORMATS | _SAFE_REGISTERED_FORMATS | _POLICY_FORMATS
     fmt = 0
     has_contents = False
     while True:
@@ -262,7 +267,7 @@ def _backup_open_clipboard(strict: bool = False) -> dict[int, bytes]:
             snapshot[fmt] = ctypes.string_at(ptr, size)
         finally:
             kernel32.GlobalUnlock(handle)
-    if strict and has_contents and not snapshot.keys() - {_CF_EXCLUDE_HISTORY, _CF_EXCLUDE_MONITOR}:
+    if strict and has_contents and not snapshot.keys() - _POLICY_FORMATS:
         raise OSError("剪贴板只有不支持还原的格式")
     return snapshot
 
@@ -278,8 +283,11 @@ def _clear_open_clipboard() -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-def _restore_open_clipboard(snapshot: dict[int, bytes]) -> None:
+def _restore_open_clipboard(snapshot: dict[int, bytes], *, skip_history: bool = False) -> None:
     _clear_open_clipboard()
+    if skip_history and snapshot and _CF_EXCLUDE_MONITOR and _CF_EXCLUDE_MONITOR not in snapshot:
+        # 恢复旧内容不应把它再推到转写记录前面，也不应触发跨设备上传。
+        snapshot = {_CF_EXCLUDE_MONITOR: bytes(4), **snapshot}
     for fmt, raw in snapshot.items():
         try:
             if not _set_format_bytes(fmt, raw):
@@ -296,14 +304,18 @@ def restore_clipboard(snapshot: dict[int, bytes]) -> None:
 def _write_open_clipboard(text: str, exclude_from_history: bool, token: bytes | None = None) -> None:
     utf16 = text.encode("utf-16-le") + b"\x00\x00"
     _clear_open_clipboard()
-    if not _set_format_bytes(CF_UNICODETEXT, utf16):
-        raise OSError(f"无法写入剪贴板，错误码={ctypes.get_last_error()}")
+    # 先声明隐私和历史策略，避免标记失败时仍把转写暴露给剪贴板服务。
     if exclude_from_history:
-        for fmt in (_CF_EXCLUDE_HISTORY, _CF_EXCLUDE_MONITOR):
-            if fmt:
-                _set_format_bytes(fmt, struct.pack("<I", 0))
+        policy = ((_CF_HISTORY, 0), (_CF_EXCLUDE_MONITOR, 0))
+    else:
+        policy = ((_CF_HISTORY, 1), (_CF_CLOUD, 0))
+    for fmt, value in policy:
+        if not fmt or not _set_format_bytes(fmt, struct.pack("<I", value)):
+            raise OSError("无法设置剪贴板历史选项")
     if token and (not _CF_TRANSIENT or not _set_format_bytes(_CF_TRANSIENT, token)):
         raise OSError("无法标记临时剪贴板内容")
+    if not _set_format_bytes(CF_UNICODETEXT, utf16):
+        raise OSError(f"无法写入剪贴板，错误码={ctypes.get_last_error()}")
 
 
 def _owns_open_clipboard(token: bytes) -> bool:
@@ -424,33 +436,43 @@ def paste_text_safely(
     target_focus: int = 0,
     cancelled: Callable[[], bool] = lambda: False,
 ) -> bool:
-    """已发送粘贴返回 True。失去目标或剪贴板已变化时让用户从托盘取回文本。"""
+    """返回是否发出粘贴。允许历史时，即使失去原目标也单独提交一次转写。"""
+    if not text or cancelled():
+        return False
     target = foreground_window() if target_hwnd is None else target_hwnd
 
     def can_paste() -> bool:
         return (bool(target) and not cancelled() and foreground_window() == target
                 and (not target_focus or focused_control(target) == target_focus))
 
-    if not text or not can_paste() or not _modifiers_released() or not can_paste():
+    # 一旦丢失目标，本次只允许写历史，即使随后切回原窗口也不补发按键。
+    should_paste = can_paste() and _modifiers_released() and can_paste()
+    if not should_paste and exclude_from_history:
         return False
 
     token = os.urandom(16)
-    with _ClipboardContext():
+    retries = 12 if exclude_from_history else 40
+    with _ClipboardContext(retries=retries):
         snapshot = _backup_open_clipboard(strict=True)
-        if not can_paste():
+        should_paste = should_paste and can_paste()
+        if cancelled() or (not should_paste and exclude_from_history):
             return False
         try:
             _write_open_clipboard(text, exclude_from_history, token)
         except Exception:
-            _restore_open_clipboard(snapshot)
+            _restore_open_clipboard(snapshot, skip_history=not exclude_from_history)
             raise
 
     # 有些应用会在 CloseClipboard 后才公布合成格式。先记序号，再核对本次唯一标记。
     sequence = int(user32.GetClipboardSequenceNumber())
+    published_at = time.monotonic()
+
     def unchanged() -> bool:
         return user32.GetClipboardSequenceNumber() == sequence and _owns_open_clipboard(token)
 
     try:
+        if not should_paste:
+            return False
         time.sleep(0.035)
         with _ClipboardContext():
             if not unchanged():
@@ -461,11 +483,21 @@ def paste_text_safely(
         if restore_delay > 0:
             time.sleep(restore_delay)
         return True
+    except OSError as exc:
+        if exclude_from_history:
+            raise
+        # 剪贴板已经提交。粘贴按键被拒绝时也要提示 Win + V，不要重复写入。
+        logger.warning("已请求加入剪贴板历史，自动粘贴失败 (%s)", type(exc).__name__)
+        return False
     finally:
         try:
+            if not exclude_from_history and user32.GetClipboardSequenceNumber() == sequence:
+                remaining = _HISTORY_READ_WINDOW - (time.monotonic() - published_at)
+                if remaining > 0:
+                    time.sleep(remaining)
             # 在同一次 OpenClipboard 内完成检查和恢复，避免覆盖用户刚复制的新内容。
-            with _ClipboardContext():
+            with _ClipboardContext(retries=retries):
                 if unchanged():
-                    _restore_open_clipboard(snapshot)
+                    _restore_open_clipboard(snapshot, skip_history=not exclude_from_history)
         except Exception as exc:
             logger.warning("无法恢复原剪贴板内容: %s", exc)

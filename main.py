@@ -589,13 +589,22 @@ class VoiceTypeApp:
                 return
 
             logger.info("转写成功 (%d 字符, ctx=%d字)", len(text), len(req.context_text))
+            try:
+                same_field = self.context_reader.matches_capture(target_hwnd, snapshot)
+            except Exception as exc:
+                # 目标检查失败时禁止按键，但仍尊重用户明确开启的本机历史记录。
+                logger.warning("无法确认原输入框 (%s)", type(exc).__name__)
+                same_field = False
             restore_delay = float(self.config.data.get("clipboard_restore_delay", 0.3))
             exclude_hist = bool(self.config.data.get("exclude_from_clipboard_history", True))
+            history_requested = False
             try:
-                pasted = self.context_reader.matches_capture(target_hwnd, snapshot) and paste_text_safely(
+                pasted = (same_field or not exclude_hist) and paste_text_safely(
                     text=text, restore_delay=restore_delay, exclude_from_history=exclude_hist,
-                    target_hwnd=target_hwnd, target_focus=target_focus, cancelled=lambda: self._shutting_down,
+                    target_hwnd=target_hwnd if same_field else 0, target_focus=target_focus if same_field else 0,
+                    cancelled=lambda: self._shutting_down,
                 )
+                history_requested = not exclude_hist
             except Exception as exc:
                 logger.warning("自动粘贴未完成 (%s)", type(exc).__name__)
                 pasted = False
@@ -604,8 +613,12 @@ class VoiceTypeApp:
             if not pasted:
                 with self._state_lock:
                     self._pending_text = text
-                self.capsule.show_error("请从托盘复制")
-                self.tray.notify("转写已完成，未能安全粘贴。请在托盘菜单选择“复制未上屏的转写”。")
+                if history_requested:
+                    self.capsule.show_error("按 Win + V 取回")
+                    self.tray.notify("转写完成，未自动粘贴。请按 Win + V 查找，或从托盘选择“复制未上屏的转写”。")
+                else:
+                    self.capsule.show_error("请从托盘复制")
+                    self.tray.notify("转写已完成，未能安全粘贴。请在托盘菜单选择“复制未上屏的转写”。")
                 return
             # 写入短期滚动记忆，供下一句上下文纠偏使用
             with self._state_lock:
