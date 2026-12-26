@@ -20,6 +20,11 @@ suppress_hotkey: true
 # 允许 XMBC 等软件模拟的匹配快捷键启动麦克风。程序自己发出的粘贴按键始终忽略。
 allow_injected_hotkey: true
 
+# 可选鼠标录音键。留空不占用鼠标，xbutton1 为第四按钮，xbutton2 为第五按钮。
+mouse_hotkey: ""
+# 启用后拦截所选侧键的原始后退或前进操作。XMBC 已映射此键时请勿再绑定同一侧键。
+suppress_mouse_hotkey: true
+
 # 防误触最短按住时长（秒）：小于此值视为误触，直接丢弃且不请求 API
 min_duration_seconds: 0.4
 

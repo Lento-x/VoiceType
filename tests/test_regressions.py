@@ -539,6 +539,69 @@ class ProvidersTest(TemporaryProject):
 
 
 class ContextAndDeliveryTest(TemporaryProject):
+    def test_short_and_long_holds_through_dispatch_and_audio(self):
+        # Exercise the real app callbacks and WAV policy, using synthetic samples
+        # and a controlled clock. No desktop input, device, service or clipboard.
+        from hotkey import WM_XBUTTONDOWN, WM_XBUTTONUP
+        for module in ("hotkey.mouse.Listener", "hotkey.keyboard.Listener",
+                       "main.focused_control", "main.foreground_window"):
+            self.enterContext(patch(module))
+        driver = self.enterContext(patch("recorder.sd.InputStream"))
+        clock = self.enterContext(patch("recorder.time"))
+        app = self.app()
+        app._busy_transcribing = False
+        app._capture_number = 0
+        app.recorder = AudioRecorder(fast_start=False, max_duration_seconds=0)
+        self.addCleanup(app.recorder.abort)
+        app.context_reader.enabled = False
+        app._start_transcription_task = MagicMock()
+        started, finished = threading.Event(), threading.Event()
+        app.capsule.show_listening.side_effect = lambda _: started.set()
+
+        def finish():
+            app._handle_hotkey_release()
+            finished.set()
+
+        listener = app.hotkey_listener = HoldHotkeyListener("f8", app._handle_hotkey_press, finish)
+        listener.start()
+        self.addCleanup(listener.stop)
+        for device in ("physical", "injected", "xbutton1", "xbutton2"):
+            mouse = device.startswith("xbutton")
+            listener.update_hotkey("f8", mouse_hotkey=device if mouse else "")
+
+            def emit(down):
+                if mouse:
+                    listener._mouse_filter(WM_XBUTTONDOWN if down else WM_XBUTTONUP,
+                                           SimpleNamespace(mouseData=int(device[-1]) << 16, flags=0))
+                else:
+                    listener._win32_event_filter(WM_KEYDOWN if down else WM_KEYUP,
+                                                 SimpleNamespace(vkCode=0x77, flags=16 if device == "injected" else 0))
+
+            for duration in (0.39, 0.40, 3.0):
+                with self.subTest(device=device, duration=duration):
+                    app._start_transcription_task.reset_mock()
+                    started.clear()
+                    finished.clear()
+                    before = self.wav.read_bytes()
+                    clock.monotonic.return_value = 0.
+                    emit(True)
+                    self.assertTrue(started.wait(2))
+                    count = int(16000 * duration)
+                    driver.call_args.kwargs["callback"](np.zeros((count, 1), dtype=np.int16), count, None, None)
+                    emit(True)
+                    clock.monotonic.return_value = duration
+                    emit(False)
+                    self.assertTrue(finished.wait(2))
+                    self.assertFalse(app.recorder.is_recording)
+                    if duration < 0.4:
+                        self.assertEqual(self.wav.read_bytes(), before)
+                        app._start_transcription_task.assert_not_called()
+                    else:
+                        app._start_transcription_task.assert_called_once()
+                        with wave.open(str(self.wav)) as wav:
+                            self.assertEqual(wav.getnframes(), count)
+        self.assertEqual(12, app._capture_number)
+
     def test_updated_blocklist_clears_history_and_pending_retry(self):
         reader = ContextReader(enabled=True, read_uia=False, privacy_blacklist=["old"])
         self.addCleanup(reader.stop)

@@ -47,6 +47,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "hotkey": "alt_r",
     "suppress_hotkey": True,
     "allow_injected_hotkey": True,
+    "mouse_hotkey": "",
+    "suppress_mouse_hotkey": True,
     "min_duration_seconds": 0.4,
     "max_duration_seconds": 120,
     "clipboard_restore_delay": 0.3,
@@ -278,12 +280,17 @@ class ConfigManager:
         self._file_values = file_values
         self._loaded_digest = sha256(content).digest()
         self.data = data
-        from hotkey_keys import normalize_hotkey
+        from hotkey_keys import normalize_hotkey, normalize_mouse
         try:
             data["hotkey"] = normalize_hotkey(data["hotkey"])
         except ValueError:
             logger.warning("快捷键格式无效，使用右 Alt")
             data["hotkey"] = DEFAULT_CONFIG["hotkey"]
+        try:
+            data["mouse_hotkey"] = normalize_mouse(data["mouse_hotkey"])
+        except ValueError:
+            logger.warning("鼠标快捷键无效，已停用侧键")
+            data["mouse_hotkey"] = ""
         if data["min_duration_seconds"] >= data["max_duration_seconds"]:
             data["min_duration_seconds"] = DEFAULT_CONFIG["min_duration_seconds"]
         data["context"]["max_chars"] = max(100, min(3000, int(data["context"]["max_chars"])))

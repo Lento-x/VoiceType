@@ -6,6 +6,19 @@ from typing import Callable
 
 # VK_RETURN with LLKHF_EXTENDED is the keypad Enter key.
 NUM_ENTER = 0x100 | 0x0D
+# Negative internal codes keep mouse buttons outside the keyboard VK namespace.
+MOUSE_CODES = {"": 0, "xbutton1": -1, "xbutton2": -2}
+MOUSE_LABELS = {"": "未设置", "xbutton1": "鼠标第四按钮（后退）", "xbutton2": "鼠标第五按钮（前进）"}
+
+
+def normalize_mouse(spec: str) -> str:
+    spec = spec.strip().lower()
+    for name, label in MOUSE_LABELS.items():
+        if spec in (name, label):
+            return name
+    raise ValueError("鼠标快捷键仅支持第四、第五按钮。")
+
+
 MODIFIERS = ("ctrl", "alt", "shift", "win")
 KEY_VK_MAP = {
     "ctrl": (0xA2, 0xA3, 0x11), "alt": (0xA4, 0xA5, 0x12),
@@ -112,6 +125,7 @@ def shortcut_warning(spec: str) -> str:
 class CaptureSession:
     """One simultaneous chord only. Mutated under the listener lock, never calls Tk."""
     foreground: Callable[[], bool]
+    mouse: bool = False
     parts: list[str] = field(default_factory=list)
     held: set[tuple[int, bool]] = field(default_factory=set)
     complete: bool = False
@@ -119,21 +133,27 @@ class CaptureSession:
     cancelled: bool = False
 
     def press(self, key: tuple[int, bool]) -> bool:
-        if self.cancelled or not self.foreground():
+        try:
+            active = self.foreground()
+        except Exception:
+            active = False
+        if self.cancelled or not active:
             self.cancelled = True
             return False
         vk, _ = key
         if vk == 0x1B:
             self.cancelled = True
             return True
-        if self.complete:
+        if self.complete or self.mouse != (vk < 0):
             return False
-        token = VK_NAMES.get(vk)
+        token = f"xbutton{-vk}" if self.mouse else VK_NAMES.get(vk)
         if not token:
             self.error = "此按键无法录制，请重新录制或手动输入。"
             self.complete = True
         elif token not in self.parts:
             self.parts.append(token)
+        if self.mouse:
+            self.complete = True
         self.held.add(key)
         return True
 
@@ -146,6 +166,8 @@ class CaptureSession:
         if not self.parts or self.error:
             return "", self.complete, self.error
         parts = self.parts
+        if self.mouse:
+            return parts[0], not self.held, ""
         if not sided and len(parts) > 1:
             generic = [_generic(t) for t in parts]
             parts = [g if generic.count(g) == 1 else t for g, t in zip(generic, parts)]

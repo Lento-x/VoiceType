@@ -161,6 +161,8 @@ class VoiceTypeApp:
             on_release=self._handle_hotkey_release,
             on_prepare=self.recorder.prepare,
             allow_injected_hotkey=bool(self.config.data.get("allow_injected_hotkey", True)),
+            mouse_hotkey=self.config.data["mouse_hotkey"],
+            suppress_mouse_hotkey=self.config.data["suppress_mouse_hotkey"],
             suppress_hotkey=bool(self.config.data.get("suppress_hotkey", True)),
         )
 
@@ -369,6 +371,8 @@ class VoiceTypeApp:
 
             self.hotkey_listener.update_hotkey(
                 allow_injected_hotkey=bool(self.config.data.get("allow_injected_hotkey", True)),
+                mouse_hotkey=self.config.data["mouse_hotkey"],
+                suppress_mouse_hotkey=self.config.data["suppress_mouse_hotkey"],
                 hotkey=str(self.config.data.get("hotkey", "alt_r")),
                 suppress_hotkey=bool(self.config.data.get("suppress_hotkey", True)),
             )

@@ -192,3 +192,111 @@ class KeyboardInputTest(unittest.TestCase):
         self.assertTrue(listener._is_active)
         key(listener, 0x56, False)
         self.assertEqual(events(listener), ["press", "release"])
+
+
+def button(listener, number, down, injected=False, tag=0):
+    data = SimpleNamespace(mouseData=(number << 16) | 12, flags=int(injected), dwExtraInfo=tag)
+    listener._mouse_filter(hk.WM_XBUTTONDOWN if down else hk.WM_XBUTTONUP, data)
+
+
+class MouseTest(unittest.TestCase):
+    def test_only_selected_button_is_consumed(self):
+        for n in (1, 2):
+            for block in (False, True):
+                listener = make(mouse_hotkey=f"xbutton{n}", suppress_mouse_hotkey=block)
+                hook = listener._mouse_listener = Mock()
+                for msg in (0x200, 0x201, 0x202, 0x204, 0x205, 0x207, 0x208, 0x20A, 0x20E):
+                    listener._mouse_filter(msg, None)
+                for down in (True, False):
+                    button(listener, 3 - n, down)
+                    button(listener, 3, down)
+                    button(listener, n, down, True, VOICE_TYPE_INPUT)
+                self.assertFalse(events(listener))
+                hook.suppress_event.assert_not_called()
+                for down in (True, False):
+                    button(listener, n, down)
+                self.assertEqual(hook.suppress_event.call_count, 2 if block else 0)
+                self.assertEqual(events(listener), ["press", "release"])
+                listener.update_hotkey("f8")
+                for down in (True, False):
+                    button(listener, n, down)
+                self.assertEqual(events(listener), ["press", "release"])
+
+    def test_overlap_and_turn_taking(self):
+        for first in (key, button):
+            for last in (key, button):
+                listener = make(mouse_hotkey="xbutton1")
+                devices = {key: F8, button: 1}
+                for fn in (first, button if first == key else key):
+                    fn(listener, devices[fn], True)
+                other = button if last == key else key
+                other(listener, devices[other], False)
+                self.assertEqual(events(listener), ["press"])
+                last(listener, devices[last], False)
+                self.assertEqual(events(listener), ["press", "release"])
+        for i in range(100):
+            for down in (True, False):
+                button(listener, 1, down)
+            for down in (True, False):
+                key(listener, F8, down, True)
+        self.assertEqual(events(listener), ["press", "release"] * 201)
+
+    def test_reconfigure_while_held_and_preserve_matching_up_policy(self):
+        listener = make(mouse_hotkey="xbutton2")
+        hook = listener._mouse_listener = Mock()
+        key(listener, F8, True)
+        button(listener, 2, True)
+        listener.update_hotkey("f9", mouse_hotkey="xbutton2", suppress_mouse_hotkey=False)
+        key(listener, F8, False)
+        self.assertEqual(events(listener), ["press"])
+        button(listener, 2, False)
+        self.assertEqual(hook.suppress_event.call_count, 2)
+        button(listener, 2, True)
+        listener.update_hotkey("f9", mouse_hotkey="xbutton1")
+        button(listener, 2, False)
+        self.assertEqual(hook.suppress_event.call_count, 2)
+        self.assertEqual(events(listener), ["press", "release"] * 2)
+        self.assertFalse(listener._retired)
+
+    def test_mouse_capture_never_binds_other_buttons_or_triggers_audio(self):
+        listener = make()
+        listener.begin_capture(lambda: True, mouse=True)
+        for down in (True, False):
+            key(listener, F8, down)
+        listener._mouse_filter(0x201, None)
+        self.assertEqual(listener.capture_preview(), ("", False, ""))
+        button(listener, 2, True)
+        self.assertEqual(listener.capture_preview(), ("xbutton2", False, ""))
+        button(listener, 2, False)
+        self.assertEqual(listener.capture_preview(), ("xbutton2", True, ""))
+        listener.end_capture()
+        self.assertFalse(events(listener))
+        self.assertFalse(listener._retired)
+
+    @patch("hotkey.keyboard.Listener")
+    @patch("hotkey.mouse.Listener")
+    def test_lazy_start_rollback_and_cleanup(self, mouse, keyboard):
+        listener = make()
+        listener.start()
+        self.addCleanup(listener.stop)
+        listener.start()
+        mouse.assert_not_called()
+        keyboard.assert_called_once()
+        listener.begin_capture(lambda: True, mouse=True)
+        listener.end_capture()
+        mouse.return_value.stop.assert_called_once()
+        listener.update_hotkey("f8", mouse_hotkey="xbutton2")
+        listener.update_hotkey("f9", mouse_hotkey="xbutton1")
+        self.assertEqual(mouse.call_count, 2)
+        listener.stop()
+        self.assertFalse(listener._dispatch_thread.is_alive())
+        self.assertEqual(mouse.return_value.stop.call_count, 2)
+        keyboard.return_value.stop.assert_called_once()
+        listener.update_hotkey("f8")
+        listener.start()
+        mouse.return_value.start.side_effect = OSError("denied")
+        with self.assertRaises(OSError):
+            listener.begin_capture(lambda: True, mouse=True)
+        self.assertIsNone(listener._mouse_listener)
+        self.assertIsNone(listener.capture_preview())
+        self.assertTrue(listener._running)
