@@ -10,6 +10,8 @@ from collections.abc import Callable
 import struct
 import time
 
+from input_origin import ULONG_PTR, VOICE_TYPE_INPUT
+
 logger = logging.getLogger(__name__)
 
 # Windows 剪贴板标准格式常量
@@ -56,8 +58,6 @@ VK_RMENU = 0xA5
 VK_LSHIFT = 0xA0
 VK_RSHIFT = 0xA1
 VK_V = 0x56
-
-ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -387,7 +387,7 @@ def _make_key_input(vk: int, key_up: bool = False, extended: bool = False) -> IN
         wScan=scan,
         dwFlags=flags,
         time=0,
-        dwExtraInfo=0,
+        dwExtraInfo=VOICE_TYPE_INPUT,
     )
     return inp
 

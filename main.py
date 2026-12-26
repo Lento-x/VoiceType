@@ -160,6 +160,7 @@ class VoiceTypeApp:
             on_press=self._handle_hotkey_press,
             on_release=self._handle_hotkey_release,
             on_prepare=self.recorder.prepare,
+            allow_injected_hotkey=bool(self.config.data.get("allow_injected_hotkey", True)),
             suppress_hotkey=bool(self.config.data.get("suppress_hotkey", True)),
         )
 
@@ -367,6 +368,7 @@ class VoiceTypeApp:
             )
 
             self.hotkey_listener.update_hotkey(
+                allow_injected_hotkey=bool(self.config.data.get("allow_injected_hotkey", True)),
                 hotkey=str(self.config.data.get("hotkey", "alt_r")),
                 suppress_hotkey=bool(self.config.data.get("suppress_hotkey", True)),
             )

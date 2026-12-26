@@ -46,6 +46,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "smart",
     "hotkey": "alt_r",
     "suppress_hotkey": True,
+    "allow_injected_hotkey": True,
     "min_duration_seconds": 0.4,
     "max_duration_seconds": 120,
     "clipboard_restore_delay": 0.3,

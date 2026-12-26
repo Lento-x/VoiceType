@@ -1,4 +1,4 @@
-"""全局按住说话快捷键监听器（Windows 低级键盘钩子，防连发、忽略注入事件、可选按键拦截）。"""
+"""Windows 全局按住说话。仅在钩子中处理匹配和拦截，录音由工作线程派发。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import threading
 from typing import Callable
 
 from pynput import keyboard
+
+from input_origin import is_own_input
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +21,7 @@ WM_SYSKEYUP = 0x0105
 
 # 低级键盘钩子标志：事件由 SendInput 等程序注入
 LLKHF_INJECTED = 0x10
+LLKHF_LOWER_IL_INJECTED = 0x02
 
 # 常用键名到 Windows Virtual-Key (VK) 码映射
 # 数值支持 tuple，表示“任意一个 VK 均可匹配”（例如通用 ctrl 匹配左/右 Ctrl）
@@ -100,14 +103,7 @@ def parse_hotkey_spec(spec: str) -> list[frozenset[int]]:
 
 
 class HoldHotkeyListener:
-    """按住说话（Push-to-Talk）全局键盘监听器。
-
-    设计要点：
-    1. 所有回调通过独立工作线程派发，确保 Windows WH_KEYBOARD_LL 钩子在微秒级返回，永不被系统卸载。
-    2. 自动过滤 LLKHF_INJECTED 事件，防止本程序 SendInput 模拟 Ctrl+V 时误触。
-    3. 当单键快捷键开启 suppress_hotkey=True 时，在 win32_event_filter 内先处理状态变更再调用
-       suppress_event()，彻底避免右 Alt 激活菜单栏或 F2 触发文件重命名。
-    """
+    """A hold lasts until the last matching input has been released."""
 
     def __init__(
         self,
@@ -116,6 +112,8 @@ class HoldHotkeyListener:
         on_release: Callable[[], None],
         suppress_hotkey: bool = True,
         on_prepare: Callable[[], None] | None = None,
+        *,
+        allow_injected_hotkey: bool = True,
     ) -> None:
         self._hotkey_spec = hotkey
         self._vk_groups = parse_hotkey_spec(hotkey)
@@ -125,7 +123,11 @@ class HoldHotkeyListener:
         self._on_prepare = on_prepare
 
         self._lock = threading.Lock()
-        self._pressed_vks: set[int] = set()
+        self._allow_injected = allow_injected_hotkey
+        # Only store matching keys. A physical and a remapped hold can overlap.
+        # Remember suppression until key-up, even across a settings change.
+        self._keys: dict[tuple[int, bool], bool] = {}
+        self._retired: dict[tuple[int, bool], bool] = {}
         self._is_active: bool = False
         self._running: bool = False
         self._queued_presses = 0
@@ -144,7 +146,8 @@ class HoldHotkeyListener:
             if self._running:
                 return
             self._running = True
-            self._pressed_vks.clear()
+            self._keys.clear()
+            self._retired.clear()
             self._is_active = False
 
         self.request_prepare()
@@ -171,7 +174,8 @@ class HoldHotkeyListener:
             if not self._running:
                 return
             self._running = False
-            self._pressed_vks.clear()
+            self._keys.clear()
+            self._retired.clear()
             self._is_active = False
 
         listener = self._listener
@@ -187,19 +191,24 @@ class HoldHotkeyListener:
             self._dispatch_thread.join(timeout=1.0)
         self._dispatch_thread = None
 
-    def update_hotkey(self, hotkey: str, suppress_hotkey: bool = True) -> None:
+    def update_hotkey(self, hotkey: str, suppress_hotkey: bool = True, *,
+                      allow_injected_hotkey: bool = True) -> None:
         """热更新快捷键配置。"""
         new_groups = parse_hotkey_spec(hotkey)
         with self._lock:
             if set(new_groups) != set(self._vk_groups):
                 # 更新键位时结束已按下的旧组合；仅改其他设置时保留按键状态。
-                if self._is_active:
-                    self._event_queue.put("release")
-                self._pressed_vks.clear()
-                self._is_active = False
+                self._retired.update(self._keys)
+                self._keys.clear()
+            elif not allow_injected_hotkey:
+                for key in tuple(self._keys):
+                    if key[1]:
+                        self._retired[key] = self._keys.pop(key)
+            self._allow_injected = allow_injected_hotkey
             self._hotkey_spec = hotkey
             self._vk_groups = new_groups
             self._suppress_hotkey = bool(suppress_hotkey) and len(new_groups) == 1
+            self._sync_hold()
         logger.info("快捷键已更新为: %s (suppress=%s)", hotkey, self._suppress_hotkey)
 
     def request_prepare(self) -> None:
@@ -215,17 +224,35 @@ class HoldHotkeyListener:
             # A slow driver may have seen release + a new press by now.
             return self._running and self._is_active and not self._queued_presses
 
-    def _is_combo_satisfied(self) -> bool:
-        return all(bool(self._pressed_vks & group) for group in self._vk_groups)
+    def _sync_hold(self) -> None:
+        pressed = {vk for vk, _ in self._keys}
+        active = all(not pressed.isdisjoint(group) for group in self._vk_groups)
+        if active != self._is_active:
+            self._is_active = active
+            if active:
+                self._queued_presses += 1
+            self._event_queue.put("press" if active else "release")
 
-    def _matches_single_hotkey(self, vk_code: int) -> bool:
-        return len(self._vk_groups) == 1 and vk_code in self._vk_groups[0]
+    def _key_event(self, vk: int, injected: bool, down: bool) -> bool:
+        key = (vk, injected)
+        if key in self._retired:
+            return self._retired[key] if down else self._retired.pop(key)
+        if key in self._keys:
+            if down:
+                return self._keys[key]
+            block = self._keys.pop(key)
+        elif (down and (self._allow_injected or not injected)
+              and any(vk in group for group in self._vk_groups)):
+            block = self._keys[key] = self._suppress_hotkey
+        else:
+            return False
+        self._sync_hold()
+        return block
 
     def _win32_event_filter(self, msg: int, data: object) -> bool:
         """Windows WH_KEYBOARD_LL 事件过滤入口（必须极快返回，不可阻塞）。"""
         flags = getattr(data, "flags", 0)
-        # 忽略程序合成的按键（例如我们的 Ctrl+V）
-        if flags & LLKHF_INJECTED:
+        if is_own_input(data):
             return True
 
         vk_code = int(getattr(data, "vkCode", 0))
@@ -234,26 +261,13 @@ class HoldHotkeyListener:
         if not is_down and not is_up:
             return True
 
-        should_suppress = False
+        injected = bool(flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED))
         with self._lock:
-            if is_down:
-                self._pressed_vks.add(vk_code)
-                if not self._is_active and self._is_combo_satisfied():
-                    self._is_active = True
-                    self._queued_presses += 1
-                    self._event_queue.put("press")
-            elif is_up:
-                self._pressed_vks.discard(vk_code)
-                if self._is_active and not self._is_combo_satisfied():
-                    self._is_active = False
-                    self._event_queue.put("release")
-
-            if self._suppress_hotkey and self._matches_single_hotkey(vk_code):
-                should_suppress = True
-
-        if should_suppress and self._listener is not None:
+            should_suppress = self._key_event(vk_code, injected, is_down)
+            listener = self._listener
+        if should_suppress and listener is not None:
             # 拦截系统默认行为（如右 Alt 聚焦菜单栏、F2 触发重命名）
-            self._listener.suppress_event()
+            listener.suppress_event()
 
         return True
 

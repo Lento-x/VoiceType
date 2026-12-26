@@ -3,6 +3,7 @@ import argparse
 import ctypes
 from pathlib import Path
 import types
+import sys
 
 from PyInstaller.archive.readers import CArchiveReader
 from pynput import keyboard
@@ -11,6 +12,7 @@ from pynput._util.win32 import SystemHook
 
 def load_module(pyz, name):
     module = types.ModuleType(name)
+    sys.modules[name] = module
     exec(pyz.extract(name), module.__dict__)
     return module
 
@@ -38,6 +40,8 @@ if __name__ == "__main__":
     parser.add_argument("--legacy", action="store_true", help="Verify the original v2.0.2 filter")
     args = parser.parse_args()
     pyz = CArchiveReader(str(args.exe)).open_embedded_archive("PYZ.pyz")
+    if not args.legacy:
+        load_module(pyz, "input_origin")
     hotkey = load_module(pyz, "hotkey")
     expected = (["press", "release"], 3)
     for injected in (False, True):

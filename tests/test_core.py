@@ -153,7 +153,8 @@ class TestHotkeyListener(unittest.TestCase):
             events.append("release")
             done_event.set()
 
-        listener = HoldHotkeyListener("alt_r", on_press=on_press, on_release=on_release, suppress_hotkey=True)
+        listener = HoldHotkeyListener("alt_r", on_press=on_press, on_release=on_release,
+                                      suppress_hotkey=True, allow_injected_hotkey=False)
         fake_pynput = MagicMock()
         listener._listener = fake_pynput
         listener._dispatch_thread = threading.Thread(target=listener._dispatch_loop, daemon=True)

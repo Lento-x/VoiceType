@@ -17,6 +17,9 @@ hotkey: alt_r
 # 拦截单键快捷键事件，防止右 Alt 激活软件菜单栏或 F2 触发文件重命名（推荐 true）
 suppress_hotkey: true
 
+# 允许 XMBC 等软件模拟的匹配快捷键启动麦克风。程序自己发出的粘贴按键始终忽略。
+allow_injected_hotkey: true
+
 # 防误触最短按住时长（秒）：小于此值视为误触，直接丢弃且不请求 API
 min_duration_seconds: 0.4
 
