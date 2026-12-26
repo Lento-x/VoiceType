@@ -3,16 +3,17 @@ package com.voicetype.android.util
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.ActivityManager
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import com.voicetype.android.service.VoiceTypeAccessibilityService
 import com.voicetype.android.service.VoiceTypeNotificationKeepAliveService
 
@@ -64,13 +65,17 @@ object PermissionHelper {
         val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
-        val hasNotif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val notificationManager = context.getSystemService(NotificationManager::class.java)
+        val canPost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED
         } else {
             true
         }
 
+        val hasNotif = canPost && notificationManager.areNotificationsEnabled() &&
+            notificationManager.getNotificationChannel(AccessibilityAutoHealer.CHANNEL_ID)?.importance !=
+            NotificationManager.IMPORTANCE_NONE
         val hasOverlay = Settings.canDrawOverlays(context)
         val a11yBound = VoiceTypeAccessibilityService.isConnected.value
         val hasA11y = isAccessibilityServiceEnabled(context)
@@ -217,7 +222,7 @@ object PermissionHelper {
 
     fun openAppDetailsSettings(context: Context) {
         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-            data = Uri.parse("package:${context.packageName}")
+            data = "package:${context.packageName}".toUri()
         }
         safeStart(context, intent)
     }
@@ -225,7 +230,7 @@ object PermissionHelper {
     fun openOverlaySettings(context: Context) {
         val intent = Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-            Uri.parse("package:${context.packageName}"),
+            "package:${context.packageName}".toUri(),
         )
         if (!safeStart(context, intent)) {
             openAppDetailsSettings(context)
@@ -244,7 +249,7 @@ object PermissionHelper {
     @SuppressLint("BatteryLife")
     fun requestIgnoreBatteryOptimizations(context: Context) {
         val direct = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-            data = Uri.parse("package:${context.packageName}")
+            data = "package:${context.packageName}".toUri()
         }
         if (!safeStart(context, direct)) {
             if (!safeStart(context, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))) {

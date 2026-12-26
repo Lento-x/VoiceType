@@ -117,6 +117,7 @@ providers:
     timeout: 60
 
   gemini:
+    base_url: "https://generativelanguage.googleapis.com"
     api_key: ""
     model: "gemini-helium"
     timeout: 60

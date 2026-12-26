@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -22,11 +23,20 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.isVisible
+import androidx.core.view.updateLayoutParams
 import com.voicetype.android.util.AppDiagnostics
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
+
+/** 先保留原屏幕上的相对位置，等实际控件完成测量后再避让键盘和系统边缘。 */
+internal fun scaleOverlayOffset(offset: Int, before: Int, after: Int): Int {
+    if (before <= 0 || after <= 0 || before == after) return offset
+    return (offset.toDouble() * after / before).roundToInt()
+}
 
 enum class CapsuleState {
     HIDDEN,
@@ -39,12 +49,15 @@ enum class CapsuleState {
 
 /** 自绘极简图标（纯白大麦克风 / 纯红呼吸点 / 银白细旋转环 / 翡翠对勾 / 琥珀点）。 */
 private class CapsuleIndicatorView(context: Context) : View(context) {
-    private val density = resources.displayMetrics.density
+    private val density get() = resources.displayMetrics.density
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val oval = RectF()
+    private val tick = Path()
     private var state: CapsuleState = CapsuleState.IDLE
     private var phase: Float = 0f
 
     fun setState(newState: CapsuleState) {
+        if (state == newState) return
         state = newState
         requestLayout()
         invalidate()
@@ -58,23 +71,23 @@ private class CapsuleIndicatorView(context: Context) : View(context) {
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val szDp = if (state == CapsuleState.IDLE) 28f else 24f
         val sz = (szDp * density).toInt()
-        setMeasuredDimension(sz, sz)
+        setMeasuredDimension(resolveSize(sz, widthMeasureSpec), resolveSize(sz, heightMeasureSpec))
     }
 
     override fun onDraw(canvas: Canvas) {
         val cx = width / 2f
         val cy = height / 2f
-        val d = density
+        val d = if (state == CapsuleState.IDLE) width / 28f else density
 
         when (state) {
             CapsuleState.IDLE -> {
                 paint.style = Paint.Style.FILL
-                paint.color = Color.parseColor("#F8FFFFFF")
+                paint.color = 0xF8FFFFFF.toInt()
                 val micW = 7.4f * d
                 val micH = 12.2f * d
                 val topY = cy - 9.2f * d
                 canvas.drawRoundRect(
-                    RectF(cx - micW / 2f, topY, cx + micW / 2f, topY + micH),
+                    cx - micW / 2f, topY, cx + micW / 2f, topY + micH,
                     micW / 2f,
                     micW / 2f,
                     paint,
@@ -83,27 +96,27 @@ private class CapsuleIndicatorView(context: Context) : View(context) {
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = 2.0f * d
                 paint.strokeCap = Paint.Cap.ROUND
-                val arcRect = RectF(cx - 7.2f * d, cy - 3.6f * d, cx + 7.2f * d, cy + 6.4f * d)
-                canvas.drawArc(arcRect, 0f, 180f, false, paint)
+                oval.set(cx - 7.2f * d, cy - 3.6f * d, cx + 7.2f * d, cy + 6.4f * d)
+                canvas.drawArc(oval, 0f, 180f, false, paint)
                 canvas.drawLine(cx, cy + 6.4f * d, cx, cy + 10.0f * d, paint)
                 canvas.drawLine(cx - 4.2f * d, cy + 10.0f * d, cx + 4.2f * d, cy + 10.0f * d, paint)
             }
             CapsuleState.RECORDING -> {
                 val pulse = 0.68f + 0.32f * sin(phase * 2.2).toFloat()
                 paint.style = Paint.Style.FILL
-                paint.color = Color.argb((255 * pulse).toInt(), 239, 68, 68)
+                paint.color = Color.argb((255 * pulse).toInt(), 255, 109, 77)
                 canvas.drawCircle(cx, cy, 5.2f * d, paint)
             }
             CapsuleState.TRANSCRIBING -> {
                 val r = 7.8f * d
-                val oval = RectF(cx - r, cy - r, cx + r, cy + r)
+                oval.set(cx - r, cy - r, cx + r, cy + r)
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = 2.0f * d
                 paint.strokeCap = Paint.Cap.ROUND
                 paint.color = Color.argb(46, 255, 255, 255)
                 canvas.drawOval(oval, paint)
 
-                paint.color = Color.parseColor("#F5FFFFFF")
+                paint.color = 0xF5FFFFFF.toInt()
                 val startDeg = (phase * 145f) % 360f
                 canvas.drawArc(oval, startDeg, 105f, false, paint)
             }
@@ -112,17 +125,18 @@ private class CapsuleIndicatorView(context: Context) : View(context) {
                 paint.strokeWidth = 2.4f * d
                 paint.strokeCap = Paint.Cap.ROUND
                 paint.strokeJoin = Paint.Join.ROUND
-                paint.color = Color.parseColor("#34D399")
-                val path = Path().apply {
+                paint.color = 0xFF34D399.toInt()
+                tick.apply {
+                    rewind()
                     moveTo(cx - 5.8f * d, cy + 0.4f * d)
                     lineTo(cx - 1.5f * d, cy + 4.6f * d)
                     lineTo(cx + 6.4f * d, cy - 4.2f * d)
                 }
-                canvas.drawPath(path, paint)
+                canvas.drawPath(tick, paint)
             }
             CapsuleState.ERROR -> {
                 paint.style = Paint.Style.FILL
-                paint.color = Color.parseColor("#F59E0B")
+                paint.color = 0xFFF59E0B.toInt()
                 canvas.drawCircle(cx, cy, 5.2f * d, paint)
             }
             CapsuleState.HIDDEN -> Unit
@@ -130,12 +144,13 @@ private class CapsuleIndicatorView(context: Context) : View(context) {
     }
 }
 
-/** 轻盈纯白 5 根圆角动感声波条。 */
+/** 五根音量条。 */
 private class MiniWaveformView(context: Context) : View(context) {
-    private val density = resources.displayMetrics.density
+    private val density get() = resources.displayMetrics.density
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val bars = FloatArray(5) { 0.2f }
-    private var targetLevel = 0f
+    private val weights = floatArrayOf(0.52f, 0.85f, 1.0f, 0.85f, 0.52f)
+    @Volatile private var targetLevel = 0f
     private var phase = 0f
 
     fun setAudioLevel(level: Float) {
@@ -144,7 +159,6 @@ private class MiniWaveformView(context: Context) : View(context) {
 
     fun stepAnimation() {
         phase += 0.18f
-        val weights = floatArrayOf(0.52f, 0.85f, 1.0f, 0.85f, 0.52f)
         for (i in bars.indices) {
             val ripple = 0.16f + 0.08f * sin(phase * 2.5 + i * 1.05).toFloat()
             val target = max(ripple, min(1f, targetLevel * weights[i] * 1.22f))
@@ -154,7 +168,8 @@ private class MiniWaveformView(context: Context) : View(context) {
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        setMeasuredDimension((38 * density).toInt(), (24 * density).toInt())
+        setMeasuredDimension(resolveSize((38 * density).toInt(), widthMeasureSpec),
+            resolveSize((24 * density).toInt(), heightMeasureSpec))
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -169,9 +184,9 @@ private class MiniWaveformView(context: Context) : View(context) {
             val v = bars[i]
             val h = (5f + v * 16f) * d
             val x = startX + i * (barW + gap)
-            paint.color = Color.argb((165 + 88 * v).toInt(), 255, 255, 255)
+            paint.color = Color.argb((190 + 65 * v).toInt(), 119, 230, 193)
             canvas.drawRoundRect(
-                RectF(x, cy - h / 2f, x + barW, cy + h / 2f),
+                x, cy - h / 2f, x + barW, cy + h / 2f,
                 barW / 2f,
                 barW / 2f,
                 paint,
@@ -192,21 +207,26 @@ class FloatingOverlayManager(
     private val onStartRecord: () -> Unit,
     private val onStopRecord: () -> Unit,
     private val onCancelRecord: () -> Unit,
+    private val onControlsLost: () -> Unit,
     private val onRetryLast: () -> Unit,
     private val onLongPressDismiss: () -> Unit,
     private val onEdgeHandleTapped: () -> Unit,
+    private val onStateChanged: (CapsuleState) -> Unit,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val density: Float
         get() = appContext.resources.displayMetrics.density
     private val isTablet: Boolean
         get() = appContext.resources.configuration.smallestScreenWidthDp >= 600
-    private val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
+    private var touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
+    private var controlDensity = 0f
+    private var controlFontScale = 0f
 
     private var capsuleView: LinearLayout? = null
     private var capsuleBg: GradientDrawable? = null
     private var capsuleParams: WindowManager.LayoutParams? = null
     private var capsuleActiveWm: WindowManager? = null
+    private var attachedScreenSize: Pair<Int, Int>? = null
     private var capsuleWindowType: Int = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
 
     private var indicatorView: CapsuleIndicatorView? = null
@@ -221,11 +241,20 @@ class FloatingOverlayManager(
 
     @Volatile
     private var state: CapsuleState = CapsuleState.HIDDEN
+        set(value) {
+            if (field == value) return
+            field = value
+            onStateChanged(value)
+        }
     private var userDraggedPosition: Pair<Int, Int>? = null
     private var lastDraggedOrientation: Int = appContext.resources.configuration.orientation
     private var lastAnchorRect: Rect? = null
     private var lastImeRect: Rect? = null
+    private var idleLayoutValid = false
     private var autoHideRunnable: Runnable? = null
+    private var recordingSeconds = 0
+    private var recordingWithContext = false
+    private var pendingLongPress: Runnable? = null
 
     private inline fun runOnMainImmediate(crossinline block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -260,12 +289,31 @@ class FloatingOverlayManager(
     /** 平板旋转横竖屏或分屏尺寸变化时自动重置旧方向拖拽坐标并重新校正边界。 */
     fun onScreenMetricsChanged() {
         mainHandler.post {
+            idleLayoutValid = false
+            if (edgeHandleView != null) {
+                releaseEdgeHandle()
+                setEdgeHandleVisible(true)
+            }
             val curOri = appContext.resources.configuration.orientation
-            if (curOri != lastDraggedOrientation) {
+            if (curOri != lastDraggedOrientation || controlDensity != density) {
                 userDraggedPosition = null
                 lastDraggedOrientation = curOri
             }
             if (state != CapsuleState.HIDDEN) {
+                val previous = attachedScreenSize
+                val current = liveScreenSize()
+                val params = capsuleParams
+                if (previous != null && previous != current && params != null) {
+                    params.x = scaleOverlayOffset(params.x, previous.first, current.first)
+                    params.y = scaleOverlayOffset(params.y, previous.second, current.second)
+                    lastAnchorRect = null
+                    lastImeRect = null
+                    if (userDraggedPosition != null) userDraggedPosition = params.x to params.y
+                    capsuleView?.let { safeUpdateView(it, params) }
+                }
+                attachedScreenSize = current
+                applyCompactCircleStyle(state == CapsuleState.IDLE)
+                if (state == CapsuleState.RECORDING) updateRecordingLabel()
                 keepInsideScreenBounds()
             }
         }
@@ -275,7 +323,7 @@ class FloatingOverlayManager(
         override fun run() {
             if (state == CapsuleState.RECORDING || state == CapsuleState.TRANSCRIBING) {
                 indicatorView?.stepAnimation()
-                if (state == CapsuleState.RECORDING) {
+                if (state == CapsuleState.RECORDING && waveformView?.isVisible == true) {
                     waveformView?.stepAnimation()
                 }
                 mainHandler.postDelayed(this, 35L)
@@ -285,6 +333,20 @@ class FloatingOverlayManager(
 
     val currentState: CapsuleState
         get() = state
+
+    fun hasHostWindow(): Boolean = resolveHostWindow() != null
+
+    val recordingControlsAvailable: Boolean
+        get() = state == CapsuleState.RECORDING && capsuleActiveWm != null
+
+    private fun stillOwnsRecordingWindow(): Boolean {
+        val view = capsuleView ?: return false
+        if (!view.isAttachedToWindow || capsuleActiveWm == null) return false
+        return when (capsuleWindowType) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY -> Settings.canDrawOverlays(appContext)
+            else -> view.context === fallbackA11yContextProvider()
+        }
+    }
 
     private fun dp(v: Float): Int = (v * density).toInt()
 
@@ -323,7 +385,7 @@ class FloatingOverlayManager(
 
     @SuppressLint("ClickableViewAccessibility")
     private fun ensureCapsuleCreated(hostCtx: Context, windowType: Int) {
-        if (capsuleView != null && capsuleWindowType == windowType) return
+        if (capsuleView?.context === hostCtx && capsuleWindowType == windowType) return
 
         // 若窗口类型发生切换（如刚授予了独立悬浮窗权限），先安全卸载旧视图再重建
         detachCapsuleViewOnly()
@@ -333,8 +395,7 @@ class FloatingOverlayManager(
         val bg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = 28f * density
-            setColor(Color.parseColor("#B8141417"))
-            setStroke(max(1, dp(1f)), Color.parseColor("#4DFFFFFF"))
+            setColor(0xED121B1F.toInt())
         }
         capsuleBg = bg
 
@@ -342,10 +403,12 @@ class FloatingOverlayManager(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             background = bg
-            elevation = 6f * density
             minimumWidth = dp(52f)
             minimumHeight = dp(52f)
             setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+            addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+                if (r - l != oldR - oldL || b - t != oldB - oldT) keepInsideScreenBounds()
+            }
         }
 
         val indicator = CapsuleIndicatorView(hostCtx).also {
@@ -353,9 +416,10 @@ class FloatingOverlayManager(
         }
 
         val title = TextView(hostCtx).apply {
-            setTextColor(Color.parseColor("#F5FFFFFF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(0xF5FFFFFF.toInt())
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            fontFeatureSettings = "tnum"
             visibility = View.GONE
         }.also {
             root.addView(
@@ -364,7 +428,7 @@ class FloatingOverlayManager(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                 ).apply {
-                    marginStart = dp(8f)
+                    weight = 1f
                 }
             )
         }
@@ -374,30 +438,24 @@ class FloatingOverlayManager(
         }.also {
             root.addView(
                 it,
-                LinearLayout.LayoutParams(dp(38f), dp(24f)).apply {
-                    marginStart = dp(10f)
-                }
+                LinearLayout.LayoutParams(dp(38f), dp(24f))
             )
         }
 
         val actionBg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = 18f * density
-            setColor(Color.parseColor("#EBF4F4F5"))
+            setColor(0xFF83EBC7.toInt())
         }
         val actionBtn = TextView(hostCtx).apply {
-            setTextColor(Color.parseColor("#09090B"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(0xFF09090B.toInt())
             gravity = Gravity.CENTER
             background = actionBg
-            minHeight = dp(38f)
-            minWidth = dp(68f)
-            setPadding(dp(16f), dp(8f), dp(16f), dp(8f))
+            maxLines = 1
             visibility = View.GONE
             setOnClickListener {
                 when (state) {
                     CapsuleState.RECORDING -> onStopRecord()
-                    CapsuleState.ERROR -> onRetryLast()
+                    CapsuleState.ERROR -> if (isVisible) onRetryLast()
                     else -> Unit
                 }
             }
@@ -407,20 +465,14 @@ class FloatingOverlayManager(
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply {
-                    marginStart = dp(12f)
-                }
+                )
             )
         }
 
         val cancelBtn = TextView(hostCtx).apply {
             text = "✕"
-            setTextColor(Color.parseColor("#CCFFFFFF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(0xCCFFFFFF.toInt())
             gravity = Gravity.CENTER
-            minWidth = dp(34f)
-            minHeight = dp(36f)
-            setPadding(dp(6f), dp(4f), dp(4f), dp(4f))
             visibility = View.GONE
             setOnClickListener {
                 when (state) {
@@ -435,9 +487,7 @@ class FloatingOverlayManager(
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply {
-                    marginStart = dp(6f)
-                }
+                )
             )
         }
 
@@ -447,18 +497,36 @@ class FloatingOverlayManager(
         var startY = 0
         var dragging = false
         var longPressed = false
+        var downState = CapsuleState.HIDDEN
+
+        root.setOnClickListener {
+            when (state) {
+                CapsuleState.IDLE -> onStartRecord()
+                CapsuleState.RECORDING -> onStopRecord()
+                CapsuleState.ERROR -> if (actionBtn.isVisible) onRetryLast()
+                else -> Unit
+            }
+        }
+        root.setOnLongClickListener {
+            if (state != CapsuleState.IDLE) false else {
+                onLongPressDismiss()
+                true
+            }
+        }
 
         val longPressRunnable = Runnable {
             if (!dragging && state == CapsuleState.IDLE) {
                 longPressed = true
-                onLongPressDismiss()
+                root.performLongClick()
             }
         }
+        pendingLongPress = longPressRunnable
 
         root.setOnTouchListener { _, event ->
             val lp = capsuleParams ?: return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    downState = state
                     downRawX = event.rawX
                     downRawY = event.rawY
                     startX = lp.x
@@ -491,14 +559,7 @@ class FloatingOverlayManager(
                 }
                 MotionEvent.ACTION_UP -> {
                     mainHandler.removeCallbacks(longPressRunnable)
-                    if (!dragging && !longPressed) {
-                        when (state) {
-                            CapsuleState.IDLE -> onStartRecord()
-                            CapsuleState.RECORDING -> onStopRecord()
-                            CapsuleState.ERROR -> onRetryLast()
-                            else -> Unit
-                        }
-                    }
+                    if (!dragging && !longPressed && downState == state) root.performClick()
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
@@ -521,12 +582,57 @@ class FloatingOverlayManager(
         waveformView = wave
         actionButton = actionBtn
         cancelButton = cancelBtn
+        controlDensity = 0f
+    }
+
+    /** 系统调整显示大小或字体时，原生 View 里存的 px 不会跟着 dp/sp 更新。
+     * 保留原窗口、触摸监听和正在进行的录音，只更新尺寸，不重挂无障碍锚点。 */
+    private fun updateControlMetrics(root: LinearLayout) {
+        val fontScale = appContext.resources.configuration.fontScale
+        if (controlDensity == density && controlFontScale == fontScale) return
+        controlDensity = density
+        controlFontScale = fontScale
+        touchSlop = ViewConfiguration.get(root.context).scaledTouchSlop
+        root.elevation = 6f * density
+        capsuleBg?.setStroke(max(1, dp(1f)), 0x45FFFFFF)
+        titleView?.apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            updateLayoutParams<LinearLayout.LayoutParams> { marginStart = dp(6f) }
+        }
+        waveformView?.updateLayoutParams<LinearLayout.LayoutParams> {
+            width = dp(38f)
+            height = dp(24f)
+            marginStart = dp(10f)
+        }
+        actionButton?.apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            minHeight = dp(48f)
+            minWidth = dp(72f)
+            setPadding(dp(14f), dp(6f), dp(14f), dp(6f))
+            (background as? GradientDrawable)?.cornerRadius = 26f * density
+            updateLayoutParams<LinearLayout.LayoutParams> { marginStart = dp(10f) }
+        }
+        cancelButton?.apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            minWidth = dp(48f)
+            minHeight = dp(48f)
+            updateLayoutParams<LinearLayout.LayoutParams> { marginStart = dp(2f) }
+        }
     }
 
     private fun applyCompactCircleStyle(isCircle: Boolean) {
         val root = capsuleView ?: return
         val ind = indicatorView ?: return
+        updateControlMetrics(root)
         val tablet = isTablet
+        root.contentDescription = when (state) {
+            CapsuleState.IDLE -> "开始语音输入，长按暂时收起"
+            CapsuleState.RECORDING -> "正在录音，点按结束"
+            else -> null
+        }
+        root.isClickable = isCircle || state == CapsuleState.RECORDING
+        root.isLongClickable = isCircle
+        cancelButton?.contentDescription = if (state == CapsuleState.RECORDING) "取消录音" else "关闭提示"
         if (isCircle) {
             val sz = if (tablet) 58f else 52f
             val pad = if (tablet) 13f else 12f
@@ -537,11 +643,12 @@ class FloatingOverlayManager(
             capsuleBg?.cornerRadius = (sz / 2f) * density
             ind.layoutParams = LinearLayout.LayoutParams(dp(iconSz), dp(iconSz))
         } else {
-            val h = if (tablet) 56f else 50f
+            val controls = state == CapsuleState.RECORDING || state == CapsuleState.ERROR
+            val h = if (controls) 60f else 52f
             root.minimumWidth = dp(if (tablet) 62f else 54f)
             root.minimumHeight = dp(h)
-            root.setPadding(dp(if (tablet) 18f else 15f), dp(8f), dp(if (tablet) 14f else 12f), dp(8f))
-            capsuleBg?.cornerRadius = (h / 2f) * density
+            root.setPadding(dp(if (tablet) 16f else 12f), dp(6f), dp(if (controls) 4f else 18f), dp(6f))
+            capsuleBg?.cornerRadius = 60f * density
             ind.layoutParams = LinearLayout.LayoutParams(dp(if (tablet) 26f else 24f), dp(if (tablet) 26f else 24f))
         }
     }
@@ -555,6 +662,10 @@ class FloatingOverlayManager(
                 return@runOnMainImmediate
             }
             val (hostCtx, winType) = resolveHostWindow() ?: return@runOnMainImmediate
+            // 650ms 巡检和窗口事件会反复报告相同位置，不重复布局引发下一轮窗口事件。
+            if (idleLayoutValid && state == CapsuleState.IDLE && capsuleView?.isAttachedToWindow == true &&
+                capsuleView?.context === hostCtx && capsuleWindowType == winType &&
+                anchorRect == lastAnchorRect && imeRect == lastImeRect) return@runOnMainImmediate
             cancelAutoHide()
             if (anchorRect != null && !anchorRect.isEmpty) {
                 lastAnchorRect = Rect(anchorRect)
@@ -577,6 +688,7 @@ class FloatingOverlayManager(
 
             positionSmart(anchorRect ?: lastAnchorRect, imeRect ?: lastImeRect, estWidthDp = 54f, estHeightDp = 54f)
             attachCapsuleIfNeeded(hostCtx, animatePopIn = wasHidden)
+            idleLayoutValid = true
             keepInsideScreenBounds()
         }
     }
@@ -589,13 +701,12 @@ class FloatingOverlayManager(
             state = CapsuleState.RECORDING
             applyCompactCircleStyle(isCircle = false)
             indicatorView?.setState(CapsuleState.RECORDING)
-            titleView?.apply {
-                text = if (hasContext) "0:00 · 上下文" else "0:00"
-                visibility = View.VISIBLE
-            }
-            waveformView?.visibility = View.VISIBLE
+            recordingSeconds = 0
+            recordingWithContext = hasContext
+            waveformView?.setAudioLevel(0f)
+            updateRecordingLabel()
             actionButton?.apply {
-                text = "■ 结束"
+                text = "结束"
                 visibility = View.VISIBLE
             }
             cancelButton?.visibility = View.VISIBLE
@@ -611,11 +722,29 @@ class FloatingOverlayManager(
         runOnMainImmediate {
             if (state != CapsuleState.RECORDING) return@runOnMainImmediate
             val totalSec = (elapsedMs / 1000L).toInt().coerceAtLeast(0)
-            val mm = totalSec / 60
-            val ss = totalSec % 60
-            val timeStr = String.format("%d:%02d", mm, ss)
-            titleView?.text = if (hasContext) "$timeStr · 上下文" else timeStr
+            if (totalSec == recordingSeconds && hasContext == recordingWithContext) return@runOnMainImmediate
+            if (totalSec > 0 && !stillOwnsRecordingWindow()) {
+                hide()
+                onControlsLost()
+                return@runOnMainImmediate
+            }
+            recordingSeconds = totalSec
+            recordingWithContext = hasContext
+            updateRecordingLabel()
         }
+    }
+
+    private fun updateRecordingLabel() {
+        val title = titleView ?: return
+        val size = liveScreenSize().first / density
+        val scale = appContext.resources.configuration.fontScale.coerceAtLeast(1f)
+        val time = "${recordingSeconds / 60}:${(recordingSeconds % 60).toString().padStart(2, '0')}"
+        // 窄屏先收起辅助信息和音量条，保证计时、结束与取消可见。
+        val showContext = recordingWithContext && size >= 265f + 110f * scale
+        title.text = if (showContext) "$time · 上下文" else time
+        title.contentDescription = if (recordingWithContext) "$time，已带上下文" else time
+        title.visibility = View.VISIBLE
+        waveformView?.isVisible = size >= 296f + 72f * scale
     }
 
     fun updateAudioLevel(level: Float) {
@@ -632,6 +761,7 @@ class FloatingOverlayManager(
             indicatorView?.setState(CapsuleState.TRANSCRIBING)
             titleView?.apply {
                 text = if (hasContext) "转写中 · 上下文" else "转写中"
+                contentDescription = null
                 visibility = View.VISIBLE
             }
             waveformView?.visibility = View.GONE
@@ -656,6 +786,7 @@ class FloatingOverlayManager(
             indicatorView?.setState(CapsuleState.SUCCESS)
             titleView?.apply {
                 text = message
+                contentDescription = null
                 visibility = View.VISIBLE
             }
             waveformView?.visibility = View.GONE
@@ -687,6 +818,7 @@ class FloatingOverlayManager(
             indicatorView?.setState(CapsuleState.ERROR)
             titleView?.apply {
                 text = shortMessage
+                contentDescription = null
                 visibility = View.VISIBLE
             }
             waveformView?.visibility = View.GONE
@@ -695,7 +827,7 @@ class FloatingOverlayManager(
                 visibility = if (canRetry) View.VISIBLE else View.GONE
             }
             cancelButton?.visibility = View.VISIBLE
-
+            capsuleView?.isClickable = canRetry
             attachCapsuleIfNeeded(hostCtx, animatePopIn = false)
             keepInsideScreenBounds()
             scheduleAutoHide(5000L) {
@@ -721,10 +853,14 @@ class FloatingOverlayManager(
     }
 
     private fun detachCapsuleViewOnly() {
+        idleLayoutValid = false
+        attachedScreenSize = null
+        pendingLongPress?.let { mainHandler.removeCallbacks(it) }
         val v = capsuleView ?: return
         val wm = capsuleActiveWm
-        if (v.isAttachedToWindow && wm != null) {
+        if (wm != null) {
             try {
+                v.animate().cancel()
                 wm.removeViewImmediate(v)
             } catch (_: Throwable) {
             }
@@ -732,25 +868,50 @@ class FloatingOverlayManager(
         capsuleActiveWm = null
     }
 
+    private fun releaseEdgeHandle() {
+        val v = edgeHandleView
+        if (v != null) {
+            try {
+                edgeActiveWm?.removeViewImmediate(v)
+            } catch (_: Throwable) {
+            }
+        }
+        edgeHandleView = null
+        edgeActiveWm = null
+        edgeHandleParams = null
+    }
+
+    /** 只释放依赖旧无障碍窗口的视图，主悬浮窗用应用上下文，服务重绑时不动它。 */
+    fun releaseServiceWindow(service: Context): Boolean {
+        if (edgeHandleView?.context === service) releaseEdgeHandle()
+        if (capsuleView?.context !== service) return false
+        val interrupt = state == CapsuleState.RECORDING
+        hide()
+        capsuleView = null
+        capsuleParams = null
+        capsuleBg = null
+        indicatorView = null
+        titleView = null
+        waveformView = null
+        actionButton = null
+        cancelButton = null
+        pendingLongPress = null
+        return interrupt
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     fun setEdgeHandleVisible(visible: Boolean) {
-        mainHandler.post {
-            if (!visible) {
-                val v = edgeHandleView
-                val wm = edgeActiveWm
-                if (v != null && v.isAttachedToWindow && wm != null) {
-                    try {
-                        wm.removeViewImmediate(v)
-                    } catch (_: Throwable) {
-                    }
-                }
-                edgeActiveWm = null
-                return@post
+        runOnMainImmediate {
+            val host = if (visible) resolveHostWindow() else null
+            if (host == null) {
+                releaseEdgeHandle()
+                return@runOnMainImmediate
             }
-
-            val (hostCtx, winType) = resolveHostWindow() ?: return@post
+            val (hostCtx, winType) = host
+            if (edgeHandleView?.context !== hostCtx) releaseEdgeHandle()
             if (edgeHandleView == null) {
                 val handle = View(hostCtx).apply {
+                    contentDescription = "唤出语音球"
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
                         cornerRadii = floatArrayOf(
@@ -759,8 +920,8 @@ class FloatingOverlayManager(
                             0f, 0f,
                             8f * density, 8f * density,
                         )
-                        setColor(Color.parseColor("#8C141417"))
-                        setStroke(max(1, dp(0.8f)), Color.parseColor("#55FFFFFF"))
+                        setColor(0x8C141417.toInt())
+                        setStroke(max(1, dp(0.8f)), 0x55FFFFFF)
                     }
                     setOnClickListener { onEdgeHandleTapped() }
                 }
@@ -778,9 +939,9 @@ class FloatingOverlayManager(
                 edgeHandleParams = params
             }
 
-            val v = edgeHandleView ?: return@post
-            val lp = edgeHandleParams ?: return@post
-            if (!v.isAttachedToWindow) {
+            val v = edgeHandleView ?: return@runOnMainImmediate
+            val lp = edgeHandleParams ?: return@runOnMainImmediate
+            if (edgeActiveWm == null) {
                 try {
                     val wm = hostCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
                     wm.addView(v, lp)
@@ -795,8 +956,10 @@ class FloatingOverlayManager(
     fun destroy() {
         hide()
         setEdgeHandleVisible(false)
-        capsuleView = null
-        edgeHandleView = null
+        mainHandler.post {
+            capsuleView = null
+            edgeHandleView = null
+        }
     }
 
     private fun positionSmart(anchor: Rect?, ime: Rect?, estWidthDp: Float, estHeightDp: Float) {
@@ -864,6 +1027,7 @@ class FloatingOverlayManager(
         val lp = capsuleParams ?: return
         if (!v.isAttachedToWindow) return
         v.post {
+            if (capsuleView !== v || !v.isAttachedToWindow) return@post
             val (screenW, screenH) = liveScreenSize()
             val w = if (v.width > 0) v.width else dp(62f)
             val h = if (v.height > 0) v.height else dp(56f)
@@ -903,6 +1067,7 @@ class FloatingOverlayManager(
                 val wm = hostCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
                 wm.addView(v, lp)
                 capsuleActiveWm = wm
+                attachedScreenSize = liveScreenSize()
                 if (animatePopIn) {
                     v.animate()
                         .alpha(1f)

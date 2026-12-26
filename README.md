@@ -1,172 +1,120 @@
-# VoiceType — Windows & Android 跨端全局语音转文字常驻工具
+# VoiceType 2.0.0
 
-轻量级全局语音输入工具（**Windows 10/11 Python 桌面版 + Android / VIVO OriginOS 原生 Kotlin 版**）：**一键/按住说话、大模型去口癖润色与上下文同音纠偏、直接无感写入任意输入框**，全程绝不抢占光标焦点。
+在 Windows、Android 手机和平板上用语音输入文字。录音结束后，VoiceType 将音频发给你选定的服务，收到结果后尝试粘贴到原输入框。语音识别需要网络和你自己的 API 密钥。
 
-## 核心特性
+**[下载 Windows x64](https://github.com/Lento-x/VoiceType/releases/download/v2.0.0/VoiceType.exe)** · **[下载 Android 手机和平板通用 APK](https://github.com/Lento-x/VoiceType/releases/download/v2.0.0/VoiceType-Android.apk)** · [离线界面预览](https://github.com/Lento-x/VoiceType/releases/download/v2.0.0/VoiceType-Preview.html) · [版本说明和校验文件](https://github.com/Lento-x/VoiceType/releases/tag/v2.0.0)
 
-- **按住说话（Push-to-Talk）**：全局监听自定义快捷键（默认 `alt_r` 右 Alt，也可改为 `f2`、`f8`、`ctrl+alt` 等），按住录音、松开自动转写；按住不足 `0.4` 秒自动视为误触丢弃。
-- **精致玻璃拟态悬浮胶囊（绝不抢焦点）**：采用 Win32 `UpdateLayeredWindow` 每像素透明 + 2× 超采样抗锯齿 + 柔和投影 + 淡入淡出动画（录音时显示 7 根圆角声波条与计时，转写时显示流光旋转环），严格设置 `WS_EX_NOACTIVATE` + `SW_SHOWNOACTIVATE` + 鼠标穿透，绝不抢走任何软件光标焦点。
-- **上下文感知同音词纠偏（轻量稳妥版）**：按住录音期间在后台通过 Windows 原生 UI Automation 无感读取当前对话框内容与输入框草稿，结合纯内存 5 分钟同窗口近期转写滚动记忆，自动纠正“见在 / 违在”等特定译法与专业术语同音错字；内置密码框自动识别与隐私黑名单保护。
-- **中文输入法兼容粘贴 & 剪贴板零污染**：底层调用 Windows 原生 `SendInput` 发送 `Ctrl+V`（绕开拼音候选框不吞字不乱码），自动标记屏蔽 Win11 剪贴板历史，并在 0.3 秒后自动恢复你原本复制的剪贴板内容。
-- **多模型后端一键切换**：
-  - **`bailian`（默认）**：阿里云百炼 `qwen-audio-3.1-asr-flash`（批处理模式），原生传入 System Prompt 与个人词库热词实现去口癖润色。
-  - **`gemini`**：官方 `google-genai` SDK，默认使用最新快速模型 **`gemini-helium`**（已替换弃用的 `gemini-2.5-flash`），一步将音频与 System Prompt 发送完成听写与润色；也可在配置中改为专用听写模型 `gemini-transcribe-1`。
-  - **`deepseek`**：先调用 DeepSeek `/v1/tools/asr` 获取逐字稿，智能润色模式下当字数超过 `15` 字时自动调用 `deepseek-chat` 执行去口癖、改口修正与标点润色。
-- **现代侧边栏可视化设置界面**：双击托盘图标（或右键 → **打开设置窗口…**）即可通过卡片切换模型后端、填写各平台 API Key、配置上下文感知与个人词库、一键预览悬浮条效果及开关 Windows 开机自启，点击“保存并生效”即时生效。
-- **容错缓存与系统托盘**：每次有效录音先原子缓存至 `temp/last_recording.wav`，断网或接口波动时保留音频并弹出 Windows 通知，通过右下角托盘菜单随时**重试上次转写**、切换后端、切换“智能润色 / 忠实逐字”模式或编辑配置。
+2.0.0 支持自动填入三家内置供应商的接口、获取和搜索模型，也可以新增兼容供应商。Windows 设置和 Android 界面采用统一布局风格，Android 还可在首页试说、核对无障碍连接和重试上一段录音。
 
----
+<p align="center">
+  <img src="assets/preview/windows.png" alt="Windows 模型与密钥设置" width="68%">
+  <img src="assets/preview/phone.png" alt="Android 手机录音与悬浮条" width="21%">
+</p>
 
-## 项目目录结构
+## 先用起来
 
-```text
-VoiceType/
-├── main.py                  # 主程序入口（单实例锁、生命周期、状态机协调）
-├── config.py                # 配置加载、保存、.env 密钥解析与 PyInstaller 路径适配
-├── hotkey.py                # 全局按住说话快捷键监听器（防连发、忽略注入键、可选按键拦截）
-├── recorder.py              # 16kHz 单声道 16-bit PCM WAV 录音与实时音量电平采集
-├── context_reader.py        # Windows UIA 上下文读取 + 近期转写滚动记忆 + 隐私黑名单
-├── clipboard_paste.py       # Win32 剪贴板安全备份恢复 + SendInput 稳定 Ctrl+V
-├── ui.py                    # UpdateLayeredWindow 玻璃拟态悬浮胶囊、winsound 提示音、pystray 托盘
-├── settings_ui.py           # 现代侧边栏可视化设置窗口（接口卡片、密钥、上下文、词库、预览）
-├── startup.py               # Windows shell:startup 开机自启快捷方式管理
-├── assets/voicetype.ico     # 应用与快捷方式图标
-├── transcriber/
-│   ├── __init__.py          # 统一接口导出与工厂函数 create_transcriber
-│   ├── base.py              # 抽象基类 Transcriber、Prompt 构造与词库注入
-│   ├── bailian.py           # 阿里云百炼 qwen-audio-3.1-asr-flash 后端
-│   ├── gemini.py            # Google GenAI SDK (gemini-helium / gemini-transcribe-1) 后端
-│   └── deepseek.py          # DeepSeek /v1/tools/asr + >15字 deepseek-chat 润色后端
-├── tests/
-│   └── test_core.py         # 核心模块单元测试
-├── config.example.yaml      # 示例配置文件（首次运行自动复制为 config.yaml）
-├── .env.example             # 环境变量密钥模板
-├── requirements.txt         # Python 依赖清单
-└── .gitignore               # 排除 .env、config.yaml、temp/ 等敏感与临时文件
-```
+| 平台 | 第一次配置 | 日常输入 | 未自动输入时 |
+| --- | --- | --- | --- |
+| Windows 10 / 11 | 运行 `VoiceType.exe`，双击托盘图标，进入“模型与密钥” | 在输入框按住右 Alt 说话，松开后等候转写 | 从托盘选择“复制未上屏的转写”，或在网络恢复后“重试上次转写” |
+| Android 8.0 及以上 | 安装统一的 `VoiceType-Android.apk`，打开“权限”和“模型”页 | 点进输入框，点悬浮球开始，再点“结束” | 点“重试”，或从“首页 → 本地记录 → 转写备份”复制 |
 
----
+从 [Releases](https://github.com/Lento-x/VoiceType/releases) 选择对应的 EXE 或 APK。只想查看效果时，下载 `VoiceType-Preview.html` 后用浏览器打开即可。升级步骤、测试条件和已知限制见[使用与验收](验收记录.md)。
 
-## 1. Windows 依赖安装步骤
+- **Windows 更新** 建议先从托盘退出旧版，保留旧程序的副本，再将新版 EXE 放到原来的程序目录。原来的 `config.yaml`、`.env` 和 `temp/` 留在原处。直接在空目录运行会使用该目录自己的配置。
+- **Android 更新** GitHub 版沿用 v1.0.0 的签名，版本代码已升至 2。请覆盖安装，升级后打开一次 VoiceType，查看无障碍是否已连接。请勿为降级而卸载或清除存储，以免丢失私有设置与转写记录。签名、后台运行、vivo / iQOO 和可选的电脑授权见 [Android 使用说明](android/README.md)。
 
-建议使用 **Python 3.10 ~ 3.12**（Windows 64 位）：
+<details>
+<summary>查看 Android 平板的双栏布局</summary>
+
+![Android 平板的语音输入、试说与本地记录](assets/preview/tablet.png)
+
+</details>
+
+## 从哪里调整体验
+
+Windows 设置窗口支持 `Ctrl+1` 至 `Ctrl+5` 切换页面、`Ctrl+S` 保存和 `Esc` 关闭。修改后直接切换页面会保留草稿。
+
+| 设置页 | 可以修改的内容 |
+| --- | --- |
+| 模型与密钥 | 选择服务和模式、填写或暂时显示密钥、调整模型和高级接口参数 |
+| 快捷键与录音 | 按住说话的快捷键、录音设备、时长限制、剪贴板选项和开机自启 |
+| 上下文与词库 | 屏幕文字、近期转写、字数上限、隐私黑名单及个人词库 |
+| 润色提示词 | 分别调整智能润色和忠实逐字的提示，支持恢复默认 |
+| 悬浮条与声音 | 位置、不透明度、音量波形、提示音和悬浮条预览 |
+
+默认按住不足 0.4 秒会丢弃。Windows 也可以在托盘右键菜单中切换服务、模式、上下文和启动设置窗口。你可以在窗口里选用 `f2`、`f8`、`ctrl_r` 等单键或 `ctrl+alt` 等组合。使用单键时可启用拦截，以减少快捷键同时触发前台应用菜单的情况。
+
+## 选用转写服务
+
+| 服务 | Windows 密钥变量 | 本项目预设及处理方式 |
+| --- | --- | --- |
+| [阿里云百炼](https://bailian.console.aliyun.com/) | `DASHSCOPE_API_KEY` 或 `BAILIAN_API_KEY` | Windows 默认选用百炼。按模型选择 Qwen Audio 原生接口或 ASR 兼容接口，支持配置二段润色 |
+| [DeepSeek](https://platform.deepseek.com/api_keys) | `DEEPSEEK_API_KEY` | Android 默认选用 DeepSeek。先取得逐字稿，智能模式可用对话模型润色。默认无上下文时超过 15 字才润色 |
+| [Google Gemini](https://aistudio.google.com/apikey) | `GEMINI_API_KEY` 或 `GOOGLE_API_KEY` | 可选择多模态或专用听写模型，例如项目内预设的 `gemini-helium` 和 `gemini-transcribe-1` |
+
+只需配置实际使用的服务。表中为程序预设，账号能否调用相应模型和接口取决于服务端。智能润色可去除口头禅、纠正中途改口并整理标点。需要保留原话时选择忠实逐字。若单独的二段润色失败，程序会尽量保留已经得到的逐字稿。
+
+### 获取、搜索和切换模型
+
+1. 在 Windows 的“模型与密钥”或 Android 的“模型”页选择供应商。三家内置服务各自预填名称、接口和候选模型。展开“接口与高级参数”可以查看地址或恢复官方接口。密钥由你提供。
+2. 选中已保存密钥的供应商时，应用会在后台获取模型列表。新填或修改密钥、地址后点“刷新模型”。刷新只查询目录，不上传录音。结果缓存在本次设置会话中。换了密钥或地址，旧列表就不能继续用于新配置。
+3. Windows 可展开模型框，或点“搜索”，也可在模型框中按 `Ctrl+F`。上下方向键移动，回车选用，`Esc` 取消。Android 点模型框右侧箭头搜索或选择。列表中“优先匹配”按服务端能力和名称估计用途，“其他模型”保留不易判断的条目。“内置候选”来自软件预设。刷新不会替你改选模型。
+4. 如果服务不提供模型列表、网络暂时不可用或目录没有列全，直接输入供应商提供的模型 ID。点“保存并生效”后使用。模型出现在目录里并不能保证账号已获授权、接口匹配或有剩余额度。
+
+| 供应商 | 默认地址 | 可选内容 |
+| --- | --- | --- |
+| DeepSeek | `https://api.deepseek.com` | [听写接口](https://api-docs.deepseek.com/zh-cn/guides/asr/)固定。智能模式从[模型目录](https://api-docs.deepseek.com/zh-cn/api/list-models/)选择润色模型 |
+| 阿里云百炼 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | [查询模型](https://help.aliyun.com/zh/model-studio/list-models)时按同地域地址读取。语音与可选的二段润色分别选择 |
+| Google Gemini | `https://generativelanguage.googleapis.com` | 从[模型列表](https://aistudio.google.com/api-reference/models/list-models)选择支持音频输入与文字输出的模型 |
+
+### 新增兼容供应商
+
+点“＋ 新增供应商”，填写便于识别的名称、可信的 HTTPS 接口、独立密钥和语音模型。可保存多家，支持改名、切换和确认后移除。Windows 托盘菜单也会列出这些服务。移除后需要保存才会更新本机配置，服务端的 API 密钥仍然存在。
+
+- 填写服务方给出的基础地址，例如 `https://speech.example.com/v1`。也可粘贴完整的转写或对话地址，程序会选中对应音频接口。只填写 `https://speech.example.com` 时自动补 `/v1`。若服务不使用版本前缀，填写 `https://speech.example.com/` 或完整接口。保留网关原有的路径前缀。不要在地址里附带账号、密钥或查询参数。
+- 使用 Bearer 密钥和兼容的 [模型列表](https://platform.openai.com/docs/api-reference/models/list)。[文件转写](https://platform.openai.com/docs/api-reference/audio/createTranscription)向 `/audio/transcriptions` 提交 WAV 文件和模型 ID，读取 JSON 中的 `text`。如果服务直接支持音频消息，选择[多模态对话](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)，通过 `/chat/completions` 发送 `input_audio`。只有文本对话能力的服务不能直接听写。
+- 可选的二段润色使用同一地址和密钥调用文本对话模型。需要原样保留逐字稿时选择“忠实逐字”。录音或等待过程中如更改接收录音的服务，请核对目标后再手动重试。
+
+Windows 会先读取 `config.yaml` 的密钥字段。留空时优先读取同目录的 `.env`，再尝试系统环境变量。也可以填写形如 `${MY_API_KEY}` 的占位符。可按 `.env.example` 新建 `.env`，只填需要的密钥。手动修改文件后，从托盘选择“重新加载配置”。程序不会把环境变量里的密钥自动抄到配置文件中。
+
+## 数据如何处理
+
+- 在设置里手动填写的 Windows 密钥会以明文保存在本地配置，Android 密钥在应用私有设置中。请勿分享真实配置、录音、备份或带密钥的截图。自定义接口地址只使用自己信任的服务。
+- 开启上下文纠错后，会在开始录音时尝试读取相关可访问文字，并结合近期转写作为纠错参考。根据模式、模型和设置，音频、文本、提示词或个人词库会发给所选服务。敏感内容建议先关闭上下文，并核对黑名单。自绘输入框有时无法提供可靠的密码标记。
+- Windows 缓存最后一段有效录音，默认路径为 `temp/last_recording.wav`。粘贴前核对目标窗口和可识别的原生控件。开启 UI Automation 读取并取得控件标识时，还会复查该标识和密码属性。标识变化或复查超时、原剪贴板无法安全备份时，可以从托盘手动复制转写。粘贴时若检测到新的复制操作，会保留新内容。系统权限差异、远程桌面和部分编辑器可能限制粘贴。
+- Android 的转写备份最多 50 条，可以逐条复制或确认后全部清空。还可在“首页 → 本地记录”确认重试上一段缓存的录音。缓存录音可能被系统清理。详见 [Android 说明](android/README.md)。
+
+## 本地开发与测试
+
+Windows 推荐使用 64 位 Python 3.11 及以上版本。此版本使用 Python 3.14 构建。以下命令在项目根目录的 PowerShell 运行，无需更改脚本执行策略。
 
 ```powershell
-# 1. 进入项目目录
-cd d:\语音转文字软件
-
-# 2. 创建并激活虚拟环境
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-
-# 3. 安装依赖（sounddevice 轮子已自带 PortAudio，无需额外安装驱动）
-pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe tests\run_isolated.py
+.\.venv\Scripts\python.exe main.py
 ```
 
-> 若 PowerShell 提示禁止执行脚本，可先在当前会话执行：
-> `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`
+`run_isolated.py` 在单独的非交互桌面运行测试。无法隔离系统剪贴板时会跳过该项实测，保留模拟竞争场景。最后一条命令用于正式启动应用，会注册全局快捷键。只做离线依赖检查时改用 `main.py --self-test`。
 
----
-
-## 2. 各平台 API Key 配置说明
-
-程序支持两种方式读取密钥（优先级：`config.yaml` 中直接填写 > `.env` 文件 > 系统环境变量），**推荐将密钥写在 `.env` 中**以免误提交：
-
-1. 复制 `.env.example` 为 `.env`，以及复制 `config.example.yaml` 为 `config.yaml`（直接运行 `python main.py` 也会自动生成 `config.yaml`）。
-2. 按需填入你准备使用的平台 API Key（无需全部填写）：
-
-| 后端 `provider` | 环境变量名 | 默认模型 | 获取地址 |
-| :--- | :--- | :--- | :--- |
-| `bailian`（默认） | `DASHSCOPE_API_KEY` | `qwen-audio-3.1-asr-flash` | [阿里云百炼控制台](https://bailian.console.aliyun.com/) |
-| `gemini` | `GEMINI_API_KEY` | `gemini-helium`（替代已弃用 `gemini-2.5-flash`） | [Google AI Studio](https://aistudio.google.com/apikey) |
-| `deepseek` | `DEEPSEEK_API_KEY` | `/v1/tools/asr` + `deepseek-chat` | [DeepSeek 开放平台](https://platform.deepseek.com/api_keys) |
-
-`.env` 示例：
-
-```dotenv
-DASHSCOPE_API_KEY=sk-xxxxxxxxxxxxxxxx
-GEMINI_API_KEY=AIzaSyxxxxxxxxxxxxxxxx
-DEEPSEEK_API_KEY=sk-xxxxxxxxxxxxxxxx
-```
-
-### 常用个性化配置（`config.yaml`）
-
-- **修改快捷键**：将 `hotkey: alt_r` 改为 `f2`、`f8`、`ctrl_r`、`caps_lock` 或组合键 `ctrl+alt`。单键模式下建议保持 `suppress_hotkey: true`，可防止右 Alt 误激活应用菜单栏或 F2 触发文件重命名。
-- **增补个人词库**：在 `custom_vocabulary` 列表中直接添加你的项目名、技术术语、人名等。
-- **自定义润色风格**：直接编辑 `system_prompt` 字段；修改保存后在托盘右键点击 **“重新加载配置”** 即可即时生效，无需重启。
-- **关闭轻提示音**：将 `sound_feedback.enabled` 设为 `false`。
-
----
-
-## 3. 启动运行
+### 构建 Windows 单文件版
 
 ```powershell
-python main.py
+.\.venv\Scripts\python.exe -m pip install pyinstaller
+.\.venv\Scripts\python.exe -m PyInstaller --noconsole --onefile --name VoiceType `
+  --distpath "dist\新版" --icon "assets/voicetype.ico" --version-file "assets/windows-version.txt" `
+  --add-data "config.example.yaml;." --hidden-import "pystray._win32" `
+  --hidden-import "pynput.keyboard._win32" --hidden-import "pynput.mouse._win32" `
+  --hidden-import "PIL._tkinter_finder" --hidden-import "comtypes.stream" `
+  --collect-submodules "comtypes" --collect-all "sounddevice" `
+  --collect-all "_sounddevice_data" --collect-data "certifi" main.py
+.\.venv\Scripts\python.exe tests\verify_windows.py
 ```
 
-启动后软件会最小化常驻在 Windows 右下角系统托盘：
-- **按住快捷键**（默认右 `Alt`）开始说话，屏幕底部浮现极简深色胶囊 `正在聆听…`；
-- **松开快捷键**后胶囊变为 `正在转写…`，转写润色完毕自动无感粘贴到当前光标位置，并在 0.3 秒后恢复原剪贴板；
-- **右键点击托盘图标**：可随时切换模型后端、切换“智能润色 / 忠实逐字”模式、重试上次转写、打开/重载配置或退出程序。
+请用构建 EXE 的同一 Python 环境运行校验脚本。它会核对系统文件属性、程序版本与 Android 版本，逐一比对打包的项目字节码和配置模板，并单独运行 EXE 的离线自检。附加 `--archive-only` 可只检查归档。Android 构建、单测和打包核对见 [Android 本地构建](android/README.md#本地构建)。
 
----
+### 主要源码
 
-## 4. 使用 PyInstaller 打包为无黑框 `.exe`
-
-安装打包工具：
-
-```powershell
-pip install pyinstaller
-```
-
-在项目根目录执行打包命令（PowerShell）：
-
-```powershell
-pyinstaller --noconsole --onefile --name VoiceType `
-  --icon "assets/voicetype.ico" `
-  --add-data "config.example.yaml;." `
-  --hidden-import "pystray._win32" `
-  --hidden-import "pynput.keyboard._win32" `
-  --hidden-import "pynput.mouse._win32" `
-  --hidden-import "PIL._tkinter_finder" `
-  --hidden-import "comtypes.stream" `
-  --collect-all "sounddevice" `
-  --collect-all "_sounddevice_data" `
-  --collect-data "certifi" `
-  main.py
-```
-
-打包完成后会生成 `dist\VoiceType.exe`：
-1. 将 `dist\VoiceType.exe` 放到你想长期存放的独立文件夹（例如 `D:\Tools\VoiceType\`）。
-2. 将你的 `.env` 和 `config.yaml` 放在与 `VoiceType.exe` **同一目录**下（首次直接双击运行也会自动在该目录生成 `config.yaml` 与 `temp/`）。
-
-> **小贴士**：若你经常在“以管理员身份运行”的软件（如管理员终端、任务管理器）中使用语音输入，可右键 `VoiceType.exe` -> 属性 -> 兼容性 -> 勾选“以管理员身份运行此程序”（Windows UIPI 机制不允许普通权限进程向管理员权限窗口发送 `SendInput` 按键）。
-
----
-
-## 5. 设置 Windows 开机自启（`shell:startup`）
-
-1. 右键 `VoiceType.exe` -> **创建快捷方式**（Windows 11 可先点“显示更多选项”）。
-2. 右键该快捷方式 -> **属性** -> 确认 **起始位置（Start in）** 指向 `VoiceType.exe` 所在文件夹（例如 `D:\Tools\VoiceType`），点击确定。
-3. 按 `Win + R` 打开“运行”对话框，输入：
-   ```text
-   shell:startup
-   ```
-   回车打开当前用户的启动文件夹。
-4. 将刚创建的 `VoiceType.exe` 快捷方式拖入该文件夹，下次开机登录 Windows 即自动静默驻留托盘。
-
----
-
-## 6. Android 原生版（`android/`，深度适配 VIVO OriginOS）
-
-项目内同时包含原生 Kotlin + Jetpack Compose 编写的 Android 客户端（详见 [android/README.md](android/README.md)）：
-
-- **点进任意输入框自动弹出悬浮语音球**：采用极简通透半透明大图标悬浮球，录音态提供声波动画与超大「■ 结束」按钮；收起键盘或返回桌面自动隐藏，长按 0.5 秒可临时收起。
-- **直接写入光标所在输入框**：多级焦点定位（兼容微信、QQ、备忘录、浏览器等），优先通过 `ACTION_SET_TEXT` 光标位置无损拼接与 `ACTION_PASTE` 直接上屏，并支持屏幕上下文同音词纠偏。
-- **独立悬浮窗架构与 VIVO 防墓碑冻结保活**：悬浮窗与核心录音引擎归软件自身独立控制（`TYPE_APPLICATION_OVERLAY`），内置 `isAccessibilityTool` 辅助工具身份认证、`1×1` 全透明穿透保活锚点、多任务隐藏防一键清理、通知监听双通道协同保活、首页与设置页直白可控的「全局语音输入总开关」与「无障碍被关闭后自动马上续上」独立开关。
-- **本地构建 APK**：
-  ```powershell
-  cd android
-  .\gradlew.bat assembleDebug
-  ```
-- **可选 ADB 永久自愈激活**：连接 USB 调试后可运行根目录的 `一键开启VIVO无障碍永久自愈.bat` 授予 `WRITE_SECURE_SETTINGS`，实现系统偷关无障碍后 0.1 秒自动恢复（随时可在软件设置中一键开关）。
+- `main.py` 协调录音、转写、目标检查和托盘。输入链路分别在 `hotkey.py`、`recorder.py`、`context_reader.py`、`clipboard_paste.py` 和 `transcriber/`。
+- `config.py` 管理配置和密钥来源，`startup.py` 处理开机自启。Windows 设置和悬浮条分别在 `settings_ui.py`、`settings_widgets.py`、`ui.py`。`provider_catalog.py` 负责模型目录，`settings_providers.py` 和 `settings_model_picker.py` 管理供应商表单及搜索。
+- `android/app/src/main/kotlin/com/voicetype/android/` 包含 Android 页面、服务、录音、存储和接口。无障碍服务与后台连接的维护要点见 [Android 说明](android/README.md#维护后台服务时)。

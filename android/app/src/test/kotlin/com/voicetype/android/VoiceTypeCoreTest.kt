@@ -127,6 +127,12 @@ class VoiceTypeCoreTest {
             )
             assertEquals("这个见在怎么理解？", ctxOut)
             assertEquals(3, server.requestCount)
+
+            // 3) 二阶段润色接口故障(HTTP 500)时，自动保底返回一阶段 ASR 原文，绝不丢稿
+            server.enqueue(MockResponse().setBody("""{"text":"这是一段超过十五个字的长语音内容用来测试保底返回"}"""))
+            server.enqueue(MockResponse().setResponseCode(500).setBody("""{"error":"overloaded"}"""))
+            val fallbackOut = ds.transcribe(TranscriptionRequest(audioFile = wav, mode = TranscribeMode.SMART))
+            assertEquals("这是一段超过十五个字的长语音内容用来测试保底返回", fallbackOut)
         } finally {
             server.shutdown()
         }

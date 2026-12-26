@@ -1,6 +1,5 @@
 package com.voicetype.android.service
 
-import android.os.Build
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import java.util.ArrayDeque
@@ -11,6 +10,7 @@ data class ScreenContextSnapshot(
     val dialogText: String = "",
     val recentHistory: List<String> = emptyList(),
     val blockedByPrivacy: Boolean = false,
+    val inputIdentity: InputIdentity? = null,
 ) {
     fun formatForPrompt(maxChars: Int = 600): String {
         if (blockedByPrivacy) return ""
@@ -23,7 +23,7 @@ data class ScreenContextSnapshot(
         if (parts.isEmpty()) return ""
         val combined = parts.joinToString("\n\n").trim()
         return if (maxChars > 0 && combined.length > maxChars) {
-            "…" + combined.takeLast(maxChars)
+            "…" + combined.takeLast(maxChars - 1)
         } else {
             combined
         }
@@ -40,7 +40,7 @@ class SessionContextMemory(
 
     fun record(packageName: String, text: String) {
         val cleaned = text.trim()
-        if (cleaned.isEmpty()) return
+        if (cleaned.isEmpty() || packageName.isBlank()) return
         val now = SystemClock.elapsedRealtime()
         val key = packageName.lowercase()
         synchronized(lock) {
@@ -71,6 +71,8 @@ class SessionContextMemory(
         }
     }
 
+    fun clear() = synchronized(lock) { buckets.clear() }
+
     private fun prune(deque: ArrayDeque<Pair<Long, String>>, now: Long) {
         while (deque.isNotEmpty() && now - deque.peekFirst()!!.first > ttlMs) {
             deque.pollFirst()
@@ -92,17 +94,10 @@ object ScreenContextExtractor {
 
     fun readNodeDraftText(node: AccessibilityNodeInfo?): String {
         if (node == null) return ""
-        if (node.isPassword) return ""
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText) {
-            return ""
-        }
+        if (node.protectedField || node.isShowingHintText) return ""
         val raw = node.text?.toString()?.trim().orEmpty()
         if (raw.isEmpty()) return ""
-        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            node.hintText?.toString()?.trim().orEmpty()
-        } else {
-            ""
-        }
+        val hint = node.hintText?.toString()?.trim().orEmpty()
         if (hint.isNotEmpty() && raw == hint) return ""
         return raw.takeLast(240)
     }
@@ -118,7 +113,7 @@ object ScreenContextExtractor {
         memory: SessionContextMemory,
         maxChars: Int = 600,
     ): ScreenContextSnapshot {
-        if (focusedEdit?.isPassword == true) {
+        if (focusedEdit?.protectedField == true) {
             return ScreenContextSnapshot(packageName = packageName, blockedByPrivacy = true)
         }
         if (isPrivacyBlocked(packageName, "", blacklist)) {
@@ -142,35 +137,65 @@ object ScreenContextExtractor {
                 return
             }
             visited++
-            if (node.isPassword) {
+            if (node.protectedField) {
                 hitPasswordField = true
                 return
             }
-            if (!node.isVisibleToUser) return
+            val visible = try {
+                node.isVisibleToUser
+            } catch (_: Throwable) {
+                false
+            }
+            if (!visible) return
 
-            val childCount = node.childCount
+            val childCount = try {
+                node.childCount
+            } catch (_: Throwable) {
+                0
+            }
             if (childCount > 0) {
                 for (i in childCount - 1 downTo 0) {
                     if (visited >= maxNodes || totalChars >= dialogBudget || hitPasswordField) break
-                    val child = node.getChild(i) ?: continue
+                    val child = try {
+                        node.getChild(i)
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
                     try {
                         walkReverse(child, depth + 1)
                     } finally {
                         @Suppress("DEPRECATION")
-                        child.recycle()
+                        try {
+                            child.recycle()
+                        } catch (_: Throwable) {
+                        }
                     }
                 }
                 return
             }
 
-            // 叶子节点提取有效文本
-            val cls = node.className?.toString().orEmpty()
+            // 叶子节点提取有效文本（支持原子笔记/Markdown 等多段落 EditText 兄弟块，只跳过当前聚焦块自身以避免重复）
+            val cls = try {
+                node.className?.toString().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
             if (cls.contains("Button", ignoreCase = true) || cls.contains("Image", ignoreCase = true)) {
                 return
             }
-            if (node.isEditable) return
+            val isFocusedSelf = try {
+                focusedEdit != null && node == focusedEdit
+            } catch (_: Throwable) {
+                false
+            }
+            if (isFocusedSelf) return
+            if (node.isShowingHintText) return
 
-            val raw = node.text?.toString() ?: node.contentDescription?.toString() ?: return
+            val raw = try {
+                node.text?.toString() ?: node.contentDescription?.toString()
+            } catch (_: Throwable) {
+                null
+            } ?: return
             val cleaned = cleanSegment(raw)
             if (cleaned.isNotEmpty() && seen.add(cleaned)) {
                 collectedRev.add(cleaned)

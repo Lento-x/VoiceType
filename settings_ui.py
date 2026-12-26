@@ -1,9 +1,9 @@
-"""VoiceType 现代侧边栏可视化设置窗口：支持卡片切换模型后端、API Key、上下文纠偏、词库、悬浮条预览与开机自启。"""
-
+"""Native Windows settings. Keep changes local until the user saves."""
 from __future__ import annotations
 
+import copy
 import logging
-import os
+import math
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Callable
@@ -11,31 +11,26 @@ from typing import Callable
 import sounddevice as sd
 from PIL import ImageTk
 
-from config import ConfigManager, DEFAULT_SYSTEM_PROMPT, DEFAULT_VERBATIM_PROMPT
+from config import APP_VERSION, ConfigManager, DEFAULT_SYSTEM_PROMPT, DEFAULT_VERBATIM_PROMPT
 from context_reader import DEFAULT_PRIVACY_BLACKLIST
 from hotkey import parse_hotkey_spec
+from provider_catalog import BASE_URLS, fetch_catalog, normalized_base
+from settings_providers import ProviderForms
+from settings_widgets import (
+    ACTIVE, BACKGROUND, BORDER, CARD, INK, JADE, LINE, MINT, SIDE, SILVER, SUB,
+    Control, OpacityScale, Surface, font, icon, rounded,
+)
 from startup import is_autostart_enabled, set_autostart
 
 logger = logging.getLogger(__name__)
 
-# 极简高级黑白灰配色体系（Linear / Apple 风格，克制中性）
-_C_BG = "#FAFAFA"
-_C_SIDEBAR = "#F4F4F5"
-_C_CARD = "#FFFFFF"
-_C_BORDER = "#E4E4E7"
-_C_INPUT_BORDER = "#D4D4D8"
-_C_ACCENT = "#18181B"
-_C_ACCENT_HOVER = "#27272A"
-_C_ACCENT_SOFT = "#F4F4F5"
-_C_ACCENT_BORDER = "#18181B"
-_C_TEXT = "#09090B"
-_C_TEXT_SEC = "#52525B"
-_C_TEXT_MUTED = "#71717A"
-_C_GREEN_BG = "#ECFDF5"
-_C_GREEN_FG = "#059669"
-_C_TAG_BG = "#F4F4F5"
-
-_FONT = "Microsoft YaHei UI"
+_PAGES = {
+    "models": "模型与密钥",
+    "input": "快捷键与录音",
+    "context": "上下文与词库",
+    "prompts": "润色提示词",
+    "appearance": "悬浮条与声音",
+}
 
 _POSITION_CHOICES = (
     ("bottom_center", "底部居中（推荐）"),
@@ -48,11 +43,20 @@ _HOTKEY_PRESETS = ("alt_r", "f2", "f8", "ctrl_r", "caps_lock", "ctrl+alt")
 _BAILIAN_MODELS = ("qwen-audio-3.1-asr-flash", "qwen3-asr-flash")
 _GEMINI_MODELS = ("gemini-helium", "gemini-transcribe-1", "gemini-4-hydrogen")
 
-_PROVIDER_CARDS_META = (
-    ("deepseek", "DeepSeek", "ASR + 对话纠偏", "推荐 · 响应快", ("DEEPSEEK_API_KEY",)),
-    ("bailian", "阿里云百炼", "Qwen Audio / ASR", "国内直连稳定", ("DASHSCOPE_API_KEY", "BAILIAN_API_KEY")),
-    ("gemini", "Google Gemini", "Helium 一步润色", "多语种上下文强", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
-)
+_PROVIDERS = {
+    "deepseek": ("DeepSeek", ("DEEPSEEK_API_KEY",)),
+    "bailian": ("阿里云百炼", ("DASHSCOPE_API_KEY", "BAILIAN_API_KEY")),
+    "gemini": ("Google Gemini", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+}
+
+
+def _valid_base_url(value: str) -> bool:
+    """使用与模型获取和保存时相同的地址规则。"""
+    try:
+        normalized_base("deepseek", value)
+        return True
+    except ValueError:
+        return False
 
 
 def _list_input_devices() -> list[tuple[str, int | str | None]]:
@@ -81,364 +85,228 @@ class SettingsWindow:
         on_saved: Callable[[], None],
         on_preview_capsule: Callable[[], None] | None = None,
         icon_image_factory: Callable[[str], object] | None = None,
+        catalog_loader: Callable | None = fetch_catalog,
     ) -> None:
         self._root = root
         self._config = config_manager
         self._on_saved = on_saved
         self._on_preview_capsule = on_preview_capsule
         self._icon_image_factory = icon_image_factory
+        self._catalog_loader = catalog_loader
 
         self._win: tk.Toplevel | None = None
         self._icon_photo: ImageTk.PhotoImage | None = None
         self._brand_photo: ImageTk.PhotoImage | None = None
         self._device_choices: list[tuple[str, int | str | None]] = []
-        self._nav_buttons: dict[str, tuple[tk.Frame, tk.Frame, tk.Label]] = {}
+        self._nav_buttons: dict[str, Control] = {}
         self._pages: dict[str, tk.Frame] = {}
-        self._provider_card_widgets: dict[str, dict[str, tk.Widget]] = {}
-        self._mode_card_widgets: dict[str, dict[str, tk.Widget]] = {}
-        self._active_page: str = "models"
+        self._providers: dict[str, Control] = {}
+        self._forms: dict[str, tk.Frame] = {}
+        self._modes: dict[str, Control] = {}
+        self._keys: dict[str, tuple[tk.Entry, Control]] = {}
+        self._fields: dict[str, tk.Widget] = {}
+        self._advanced_panels = {}
+        self._scroll_positions: dict[str, float] = {}
+        self._active_page = ""
+        self._dirty = False
+        self._scale = 1.0
+        self._traces = []
 
     def open(self) -> None:
         if self._win is not None and self._win.winfo_exists():
             self._win.deiconify()
             self._win.lift()
-            self._win.focus_force()
+            self._win.focus_set()
             return
         self._build_window()
 
     def close(self) -> None:
         if self._win is not None and self._win.winfo_exists():
-            try:
-                self._win.destroy()
-            except Exception:
-                pass
+            self._mask_keys()
+            for var, handle in self._traces:
+                var.trace_remove("write", handle)
+            self._traces.clear()
+            for var in self._key_vars.values():
+                var.set("")
+            self._key_vars.clear()
+            self._provider_forms.close()
+            self._provider_forms = None
+            self._win.destroy()
+            self._icon_photo = self._brand_photo = None
+            self._observed.clear()
+            self._initial.clear()
         self._win = None
-        self._nav_buttons.clear()
-        self._pages.clear()
-        self._provider_card_widgets.clear()
-        self._mode_card_widgets.clear()
+        for state in (self._nav_buttons, self._pages, self._providers, self._forms,
+                      self._modes, self._keys, self._fields, self._advanced_panels, self._scroll_positions):
+            state.clear()
+        self._active_page = ""
+        self._dirty = False
 
-    # ---- 基础 UI 构造组件 ----
+    def _confirm_close(self) -> None:
+        if self._dirty:
+            choice = messagebox.askyesnocancel(
+                "尚未保存", "保存对设置的修改吗？", parent=self._win,
+            )
+            if choice is None:
+                return
+            if choice:
+                self._save_and_apply()
+                return
+        self.close()
 
-    def _make_card(self, parent: tk.Widget, title: str, subtitle: str = "") -> tk.Frame:
-        outer = tk.Frame(
-            parent,
-            bg=_C_CARD,
-            highlightbackground=_C_BORDER,
-            highlightthickness=1,
-            bd=0,
-        )
-        outer.pack(fill="x", pady=(0, 14))
-        inner = tk.Frame(outer, bg=_C_CARD, padx=18, pady=15)
-        inner.pack(fill="both", expand=True)
+    def _dp(self, units: float) -> int:
+        return round(self._scale * units)
 
-        tk.Label(
-            inner,
-            text=title,
-            bg=_C_CARD,
-            fg=_C_TEXT,
-            font=(_FONT, 10, "bold"),
-            anchor="w",
-        ).pack(fill="x")
-        if subtitle:
-            tk.Label(
-                inner,
-                text=subtitle,
-                bg=_C_CARD,
-                fg=_C_TEXT_MUTED,
-                font=(_FONT, 8),
-                anchor="w",
-            ).pack(fill="x", pady=(2, 10))
-        else:
-            tk.Frame(inner, bg=_C_CARD, height=8).pack(fill="x")
-        body = tk.Frame(inner, bg=_C_CARD)
-        body.pack(fill="both", expand=True)
-        return body
+    def _build_window(self):
+        from ui import get_work_area
 
-    def _make_entry(
-        self,
-        parent: tk.Widget,
-        textvariable: tk.Variable,
-        show: str = "",
-        width: int = 28,
-    ) -> tuple[tk.Frame, tk.Entry]:
-        wrap = tk.Frame(
-            parent,
-            bg=_C_CARD,
-            highlightbackground=_C_INPUT_BORDER,
-            highlightcolor=_C_ACCENT,
-            highlightthickness=1,
-            bd=0,
-        )
-        entry = tk.Entry(
-            wrap,
-            textvariable=textvariable,
-            show=show,
-            width=width,
-            bg=_C_CARD,
-            fg=_C_TEXT,
-            insertbackground=_C_ACCENT,
-            relief="flat",
-            bd=0,
-            font=(_FONT, 9),
-        )
-        entry.pack(fill="both", expand=True, padx=9, pady=6)
-        entry.bind("<FocusIn>", lambda _e: wrap.configure(highlightbackground=_C_ACCENT))
-        entry.bind("<FocusOut>", lambda _e: wrap.configure(highlightbackground=_C_INPUT_BORDER))
-        return wrap, entry
-
-    def _make_text_area(self, parent: tk.Widget, height: int = 6) -> tuple[tk.Frame, tk.Text]:
-        wrap = tk.Frame(
-            parent,
-            bg=_C_CARD,
-            highlightbackground=_C_INPUT_BORDER,
-            highlightthickness=1,
-            bd=0,
-        )
-        sb = ttk.Scrollbar(wrap, orient="vertical")
-        txt = tk.Text(
-            wrap,
-            height=height,
-            bg=_C_CARD,
-            fg=_C_TEXT,
-            insertbackground=_C_ACCENT,
-            relief="flat",
-            bd=0,
-            wrap="word",
-            font=(_FONT, 9),
-            padx=10,
-            pady=8,
-            yscrollcommand=sb.set,
-        )
-        sb.configure(command=txt.yview)
-        sb.pack(side="right", fill="y")
-        txt.pack(side="left", fill="both", expand=True)
-        txt.bind("<FocusIn>", lambda _e: wrap.configure(highlightbackground=_C_ACCENT))
-        txt.bind("<FocusOut>", lambda _e: wrap.configure(highlightbackground=_C_INPUT_BORDER))
-        return wrap, txt
-
-    def _make_button(
-        self,
-        parent: tk.Widget,
-        text: str,
-        command: Callable[[], None],
-        variant: str = "secondary",
-        padx: int = 16,
-        pady: int = 7,
-    ) -> tk.Label:
-        styles = {
-            "primary": (_C_ACCENT, "#FFFFFF", _C_ACCENT_HOVER, _C_ACCENT),
-            "soft": ("#FFFFFF", _C_TEXT, "#F4F4F5", _C_INPUT_BORDER),
-            "secondary": ("#F4F4F5", _C_TEXT_SEC, "#E4E4E7", _C_BORDER),
-        }
-        bg, fg, hover_bg, border = styles.get(variant, styles["secondary"])
-        btn = tk.Label(
-            parent,
-            text=text,
-            bg=bg,
-            fg=fg,
-            font=(_FONT, 9, "bold" if variant == "primary" else "normal"),
-            padx=padx,
-            pady=pady,
-            cursor="hand2",
-            highlightbackground=border,
-            highlightthickness=1 if variant != "primary" else 0,
-        )
-        btn.bind("<Enter>", lambda _e: btn.configure(bg=hover_bg))
-        btn.bind("<Leave>", lambda _e: btn.configure(bg=bg))
-        btn.bind("<Button-1>", lambda _e: command())
-        return btn
-
-    def _make_checkbox(self, parent: tk.Widget, text: str, variable: tk.BooleanVar) -> tk.Checkbutton:
-        return tk.Checkbutton(
-            parent,
-            text=text,
-            variable=variable,
-            bg=_C_CARD,
-            activebackground=_C_CARD,
-            fg=_C_TEXT,
-            activeforeground=_C_TEXT,
-            selectcolor=_C_CARD,
-            font=(_FONT, 9),
-            cursor="hand2",
-            anchor="w",
-        )
-
-    # ---- 主窗口组装 ----
-
-    def _build_window(self) -> None:
-        win = tk.Toplevel(self._root)
-        win.title("VoiceType 设置")
-        win.configure(bg=_C_BG)
-        win.minsize(780, 620)
-        win.protocol("WM_DELETE_WINDOW", self.close)
-        self._win = win
-
-        # 窗口图标与侧边栏品牌图标
-        if self._icon_image_factory is not None:
-            try:
-                pil_img = self._icon_image_factory("idle")
-                self._icon_photo = ImageTk.PhotoImage(pil_img)  # type: ignore[arg-type]
-                win.iconphoto(False, self._icon_photo)
-                brand_resized = pil_img.resize((30, 30))  # type: ignore[attr-defined]
-                self._brand_photo = ImageTk.PhotoImage(brand_resized)
-            except Exception:
-                pass
-
-        # 居中显示
-        win_w, win_h = 840, 660
-        scr_w = win.winfo_screenwidth()
-        scr_h = win.winfo_screenheight()
-        pos_x = max(20, (scr_w - win_w) // 2)
-        pos_y = max(20, (scr_h - win_h) // 2 - 20)
-        win.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
-
-        # 美化下拉框 / 滚动条 ttk 样式
+        win = self._win = tk.Toplevel(self._root, bg=BACKGROUND)
+        win.withdraw()
+        win.title(f"VoiceType {APP_VERSION} 设置")
+        win.protocol("WM_DELETE_WINDOW", self._confirm_close)
+        if self._icon_image_factory:
+            self._icon_photo = ImageTk.PhotoImage(self._icon_image_factory("idle"), master=win)
+            win.iconphoto(False, self._icon_photo)
+        self._scale = round(win.winfo_fpixels("1i") / 96, 2)
+        dp = self._dp
+        left, top, right, bottom = get_work_area()
+        width = min(dp(972), max(1, right-left-dp(36)))
+        height = min(dp(706), max(1, bottom-top-dp(80)))
+        win.minsize(min(width, dp(820)), min(height, dp(470)))
+        win.geometry(f"{width}x{height}+{left+(right-left-width)//2}+{top+(bottom-top-height)//2}")
         style = ttk.Style(win)
-        try:
-            style.theme_use("clam")
-        except Exception:
-            pass
-        style.configure(
-            "Modern.TCombobox",
-            fieldbackground=_C_CARD,
-            background="#F1F5F9",
-            bordercolor=_C_INPUT_BORDER,
-            arrowcolor=_C_TEXT_SEC,
-            padding=5,
-            font=(_FONT, 9),
-        )
-        style.configure("Modern.Horizontal.TScale", background=_C_CARD, troughcolor="#E2E8F0")
-
-        # 绑定当前配置到变量
+        style.theme_use("clam")
+        style.configure("VT.TCombobox", fieldbackground=CARD, background=CARD, foreground=INK,
+                        arrowcolor=SUB, arrowsize=dp(13), bordercolor=BORDER, lightcolor=CARD,
+                        darkcolor=CARD, padding=(dp(10), dp(6)))
+        style.map("VT.TCombobox", fieldbackground=[("readonly", CARD)],
+                  foreground=[("readonly", INK)], bordercolor=[("focus", JADE)],
+                  selectbackground=[("readonly", CARD)], selectforeground=[("readonly", INK)])
+        style.layout("VT.Vertical.TScrollbar", [
+            ("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+                ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})
+            ]})
+        ])
+        style.configure("VT.Vertical.TScrollbar", background=BORDER, troughcolor=BACKGROUND,
+                        bordercolor=BACKGROUND, lightcolor=BORDER, darkcolor=BORDER,
+                        arrowsize=dp(8), borderwidth=0, relief="flat", gripcount=0)
         self._init_vars()
+        self._initial = copy.deepcopy(self._config.data)
+        self._initial_autostart = self._autostart_var.get()
+        self._build_sidebar(win)
+        main = tk.Frame(win, bg=BACKGROUND)
+        main.pack(fill="both", expand=True)
 
-        # 整体上下结构：主体（左导航 + 右内容） + 底部固定保存栏
-        body = tk.Frame(win, bg=_C_BG)
-        body.pack(fill="both", expand=True)
-
-        # ---- 左侧导航栏 ----
-        sidebar = tk.Frame(body, bg=_C_SIDEBAR, width=196)
-        sidebar.pack(side="left", fill="y")
-        sidebar.pack_propagate(False)
-        tk.Frame(body, bg=_C_BORDER, width=1).pack(side="left", fill="y")
-
-        brand = tk.Frame(sidebar, bg=_C_SIDEBAR, padx=16, pady=18)
-        brand.pack(fill="x")
-        if self._brand_photo is not None:
-            tk.Label(brand, image=self._brand_photo, bg=_C_SIDEBAR).pack(side="left", padx=(0, 10))
-        brand_txt = tk.Frame(brand, bg=_C_SIDEBAR)
-        brand_txt.pack(side="left")
-        tk.Label(brand_txt, text="VoiceType", bg=_C_SIDEBAR, fg=_C_TEXT, font=(_FONT, 12, "bold")).pack(anchor="w")
-        tk.Label(brand_txt, text="全局语音转文字", bg=_C_SIDEBAR, fg=_C_TEXT_MUTED, font=(_FONT, 8)).pack(anchor="w")
-
-        nav_items = [
-            ("models", "模型与密钥"),
-            ("context", "上下文与词库"),
-            ("prompts", "润色提示词"),
-            ("appearance", "录音与外观"),
-        ]
-        nav_wrap = tk.Frame(sidebar, bg=_C_SIDEBAR, padx=10)
-        nav_wrap.pack(fill="x", pady=(4, 0))
-        for key, label in nav_items:
-            row = tk.Frame(nav_wrap, bg=_C_SIDEBAR, cursor="hand2")
-            row.pack(fill="x", pady=3)
-            bar = tk.Frame(row, bg=_C_SIDEBAR, width=3)
-            bar.pack(side="left", fill="y", pady=5)
-            lbl = tk.Label(
-                row,
-                text=label,
-                bg=_C_SIDEBAR,
-                fg=_C_TEXT_SEC,
-                font=(_FONT, 9),
-                anchor="w",
-                padx=12,
-                pady=9,
-                cursor="hand2",
-            )
-            lbl.pack(side="left", fill="x", expand=True)
-            for w in (row, bar, lbl):
-                w.bind("<Button-1>", lambda _e, k=key: self._select_page(k))
-            self._nav_buttons[key] = (row, bar, lbl)
-
-        # 侧边栏底部快捷体验与路径信息
-        sb_footer = tk.Frame(sidebar, bg=_C_SIDEBAR, padx=14, pady=14)
-        sb_footer.pack(side="bottom", fill="x")
-        if self._on_preview_capsule is not None:
-            preview_btn = self._make_button(
-                sb_footer,
-                "预览悬浮提示条",
-                self._on_preview_capsule,
-                variant="soft",
-                padx=10,
-                pady=6,
-            )
-            preview_btn.pack(fill="x", pady=(0, 10))
-        tk.Label(
-            sb_footer,
-            text=f"快捷键：{self._config.data.get('hotkey', 'alt_r')}\n保存即热重载生效",
-            bg=_C_SIDEBAR,
-            fg=_C_TEXT_MUTED,
-            font=(_FONT, 8),
-            justify="left",
-            anchor="w",
-        ).pack(fill="x")
-
-        # ---- 右侧可滚动内容区 ----
-        right_shell = tk.Frame(body, bg=_C_BG)
-        right_shell.pack(side="left", fill="both", expand=True)
-
-        self._scroll_canvas = tk.Canvas(right_shell, bg=_C_BG, highlightthickness=0, bd=0)
-        vbar = ttk.Scrollbar(right_shell, orient="vertical", command=self._scroll_canvas.yview)
-        self._scroll_canvas.configure(yscrollcommand=vbar.set)
-        vbar.pack(side="right", fill="y")
-        self._scroll_canvas.pack(side="left", fill="both", expand=True)
-
-        self._content_host = tk.Frame(self._scroll_canvas, bg=_C_BG, padx=22, pady=18)
-        self._canvas_window_id = self._scroll_canvas.create_window(
-            (0, 0), window=self._content_host, anchor="nw"
-        )
-        self._content_host.bind(
-            "<Configure>",
-            lambda _e: self._scroll_canvas.configure(scrollregion=self._scroll_canvas.bbox("all")),
-        )
-        self._scroll_canvas.bind(
-            "<Configure>",
-            lambda e: self._scroll_canvas.itemconfigure(self._canvas_window_id, width=e.width),
-        )
-        win.bind("<MouseWheel>", self._on_mousewheel)
-
-        # 构建 4 个独立页面
-        self._pages["models"] = self._build_models_page(self._content_host)
-        self._pages["context"] = self._build_context_page(self._content_host)
-        self._pages["prompts"] = self._build_prompts_page(self._content_host)
-        self._pages["appearance"] = self._build_appearance_page(self._content_host)
-
-        # ---- 底部固定操作栏 ----
-        tk.Frame(win, bg=_C_BORDER, height=1).pack(fill="x")
-        footer = tk.Frame(win, bg=_C_CARD, padx=20, pady=12)
-        footer.pack(fill="x")
-        tk.Label(
-            footer,
-            text=f"配置路径：{self._config.config_path}",
-            bg=_C_CARD,
-            fg=_C_TEXT_MUTED,
-            font=(_FONT, 8),
-        ).pack(side="left")
-
-        self._make_button(footer, "保存并生效", self._save_and_apply, variant="primary", padx=20, pady=7).pack(
-            side="right"
-        )
-        self._make_button(footer, "取消", self.close, variant="secondary", padx=16, pady=7).pack(
-            side="right", padx=(0, 10)
-        )
-
+        self._footer(main)
+        self._heading = self._label(main, "", 17, True)
+        self._heading.pack(fill="x", padx=dp(28), pady=(dp(22), dp(14)))
+        self._scroll_canvas = canvas = tk.Canvas(main, bg=BACKGROUND, bd=0, highlightthickness=0, width=1, height=1)
+        bar = ttk.Scrollbar(main, style="VT.Vertical.TScrollbar", command=canvas.yview)
+        def scroll_changed(first, last):
+            bar.set(first, last)
+            if float(first) <= 0 and float(last) >= 1:
+                bar.pack_forget()
+            elif not bar.winfo_manager():
+                bar.pack(side="right", fill="y", before=canvas)
+        canvas.configure(yscrollcommand=scroll_changed)
+        canvas.pack(fill="both", expand=True)
+        self._inner = tk.Frame(canvas, bg=BACKGROUND)
+        self._slot = canvas.create_window(0, 0, anchor="nw", window=self._inner)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(self._slot, width=e.width))
+        self._inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox(self._slot)))
+        for key in _PAGES:
+            page = self._pages[key] = tk.Frame(self._inner, bg=BACKGROUND)
+            getattr(self, "_build_" + key + "_page")(page)
         self._select_page("models")
-        self._refresh_provider_cards()
-        self._refresh_mode_cards()
+        self._pick_provider(self._provider_var.get())
+        self._pick_mode(self._mode_var.get())
+        self._watch_changes()
 
+        win.bind("<MouseWheel>", self._on_mousewheel)
+        win.bind("<FocusIn>", self._keep_visible, add="+")
+        win.bind("<FocusOut>", self._on_focus_out, add="+")
+        win.bind("<Unmap>", lambda e: self._mask_keys() if e.widget == win else None)
+        win.bind("<Escape>", lambda e: self._confirm_close())
+        win.bind("<Control-s>", lambda e: self._save_and_apply())
+        win.bind("<Control-S>", lambda e: self._save_and_apply())
+        for i, key in enumerate(_PAGES, 1):
+            win.bind(f"<Control-Key-{i}>", lambda e, k=key: self._select_page(k))
+        win.deiconify()
         win.lift()
-        win.focus_force()
+        win.focus_set()
+
+    def _label(self, parent, title, size=10, bold=False, fg=INK, wrap=False):
+        label = tk.Label(parent, text=title, font=font(size, bold), fg=fg,
+                         bg=parent.cget("background"), anchor="w", justify="left", bd=0, padx=0, pady=0)
+        if wrap:
+            label.bind("<Configure>", lambda e: label.configure(wraplength=max(40, e.width - 2)))
+        return label
+
+    def _build_sidebar(self, win):
+        dp = self._dp
+        side = tk.Frame(win, bg=SIDE, width=dp(202))
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+        brand = tk.Frame(side, bg=SIDE)
+        brand.pack(fill="x", padx=dp(22), pady=(dp(25), dp(30)))
+        self._brand_photo = icon(win, "brand", SIDE, dp(35))
+        tk.Label(brand, image=self._brand_photo, bg=SIDE, bd=0).pack(side="left", padx=(0, dp(10)))
+        tk.Label(brand, text="VoiceType", fg=CARD, bg=SIDE, bd=0, padx=0,
+                 font=("Segoe UI", 15, "bold")).pack(side="left")
+        for key, name in _PAGES.items():
+            item = Control(side, dp, name, lambda k=key: self._select_page(k), "nav", height=50, glyph=key)
+            item.pack(fill="x", padx=dp(12), pady=dp(2))
+            self._nav_buttons[key] = item
+        guide = tk.Frame(side, bg=SIDE)
+        # 小屏或高缩放时，优先保证五个导航项可见，不截断底部提示。
+        def fit_guide(event):
+            available = event.height - sum(
+                widget.winfo_reqheight() + dp(4) for widget in self._nav_buttons.values()
+            ) - brand.winfo_reqheight() - dp(55)
+            if available >= guide.winfo_reqheight() + dp(48):
+                if not guide.winfo_manager():
+                    guide.pack(side="bottom", fill="x", padx=dp(22), pady=dp(24))
+            else:
+                guide.pack_forget()
+        side.bind("<Configure>", fit_guide)
+        tk.Frame(guide, height=dp(1), bg="#354346").pack(fill="x")
+        self._label(guide, "按住说话", 9, fg=SILVER).pack(anchor="w", pady=(dp(15), dp(7)))
+        badge = Surface(guide, dp, padding=(10, 4), radius=8, fill=ACTIVE, border="#465759")
+        badge.pack(anchor="w")
+        hotkey = str(self._config.data["hotkey"])
+        names = {"alt_r": "右 Alt", "ctrl_r": "右 Ctrl", "caps_lock": "Caps Lock"}
+        hotkey = names.get(hotkey, hotkey.upper().replace("+", " + "))
+        caption = self._label(badge.body, hotkey, 10, True, MINT)
+        caption.configure(wraplength=dp(134))
+        caption.pack()
+        self._label(guide, "松开后自动转写并粘贴", 9, fg=SILVER).pack(anchor="w", pady=(dp(8), 0))
+
+    def _footer(self, parent):
+        dp = self._dp
+        footer = tk.Frame(parent, bg=CARD)
+        footer.pack(side="bottom", fill="x")
+        tk.Frame(footer, bg=LINE, height=dp(1)).pack(fill="x")
+        row = tk.Frame(footer, bg=CARD)
+        row.pack(fill="x", padx=dp(25), pady=dp(13))
+        Control(row, dp, "保存并生效", self._save_and_apply, "primary", width=126, height=44).pack(side="right")
+        Control(row, dp, "取消", self.close, width=78, height=44).pack(side="right", padx=dp(8))
+        self._status = self._label(row, "Ctrl + S  保存设置", 9, fg=SUB)
+        self._status.pack(fill="x", pady=(0, dp(3)))
+        self._path = self._label(row, "", 8, fg=SUB)
+        self._path.pack(fill="x")
+        self._path.bind("<Configure>", self._fit_path)
+
+    def _fit_path(self, event):
+        path = str(self._config.config_path)
+        measure = lambda s: int(self._path.tk.call("font", "measure", self._path.cget("font"), s))
+        if measure(path) > event.width:
+            start = path[:3] + "…"
+            tail = path[3:]
+            while tail and measure(start + tail) > event.width:
+                tail = tail[1:]
+            path = start + tail
+        if self._path.cget("text") != path:
+            self._path.configure(text=path)
 
     def _init_vars(self) -> None:
         data = self._config.data
@@ -451,51 +319,51 @@ class SettingsWindow:
         sound_cfg = data.get("sound_feedback", {})
         ctx_cfg = self._config.context_config
 
-        self._provider_var = tk.StringVar(value=str(data.get("provider", "bailian")))
-        self._mode_var = tk.StringVar(value=str(data.get("mode", "smart")))
-        self._hotkey_var = tk.StringVar(value=str(data.get("hotkey", "alt_r")))
-        self._suppress_hotkey_var = tk.BooleanVar(value=bool(data.get("suppress_hotkey", True)))
-        self._autostart_var = tk.BooleanVar(value=is_autostart_enabled())
+        current = data.get("provider", "bailian")
+        self._provider_var = tk.StringVar(self._win, value=current if current in self._config.provider_labels() else "bailian")
+        self._mode_var = tk.StringVar(self._win, value=str(data.get("mode", "smart")))
+        self._hotkey_var = tk.StringVar(self._win, value=str(data.get("hotkey", "alt_r")))
+        self._suppress_hotkey_var = tk.BooleanVar(self._win, value=bool(data.get("suppress_hotkey", True)))
+        self._autostart_var = tk.BooleanVar(self._win, value=is_autostart_enabled())
 
         # API Keys & 模型
-        self._bailian_key_var = tk.StringVar(value=str(b_cfg.get("api_key", "") or ""))
-        self._bailian_model_var = tk.StringVar(value=str(b_cfg.get("model", "qwen-audio-3.1-asr-flash")))
+        self._bailian_key_var = tk.StringVar(self._win, value=str(b_cfg.get("api_key", "") or ""))
+        self._bailian_model_var = tk.StringVar(self._win, value=str(b_cfg.get("model", "qwen-audio-3.1-asr-flash")))
         self._bailian_base_url_var = tk.StringVar(
-            value=str(b_cfg.get("base_url", "https://dashscope.aliyuncs.com/compatible-mode/v1"))
+            self._win, value=str(b_cfg.get("base_url", "https://dashscope.aliyuncs.com/compatible-mode/v1"))
         )
-        self._bailian_lang_var = tk.StringVar(value=str(b_cfg.get("language", "") or ""))
-        self._bailian_polish_model_var = tk.StringVar(value=str(b_cfg.get("polish_model", "") or ""))
+        self._bailian_lang_var = tk.StringVar(self._win, value=str(b_cfg.get("language", "") or ""))
+        self._bailian_polish_model_var = tk.StringVar(self._win, value=str(b_cfg.get("polish_model", "") or ""))
 
-        self._gemini_key_var = tk.StringVar(value=str(g_cfg.get("api_key", "") or ""))
-        self._gemini_model_var = tk.StringVar(value=str(g_cfg.get("model", "gemini-helium")))
+        self._gemini_key_var = tk.StringVar(self._win, value=str(g_cfg.get("api_key", "") or ""))
+        self._gemini_base_url_var = tk.StringVar(self._win, value=str(g_cfg.get("base_url", BASE_URLS["gemini"])))
+        self._gemini_model_var = tk.StringVar(self._win, value=str(g_cfg.get("model", "gemini-helium")))
 
-        self._deepseek_key_var = tk.StringVar(value=str(d_cfg.get("api_key", "") or ""))
-        self._deepseek_base_url_var = tk.StringVar(value=str(d_cfg.get("base_url", "https://api.deepseek.com")))
-        self._deepseek_chat_model_var = tk.StringVar(value=str(d_cfg.get("chat_model", "deepseek-chat")))
-        self._deepseek_min_chars_var = tk.StringVar(value=str(d_cfg.get("polish_min_chars", 15)))
+        self._deepseek_key_var = tk.StringVar(self._win, value=str(d_cfg.get("api_key", "") or ""))
+        self._deepseek_base_url_var = tk.StringVar(self._win, value=str(d_cfg.get("base_url", "https://api.deepseek.com")))
+        self._deepseek_chat_model_var = tk.StringVar(self._win, value=str(d_cfg.get("chat_model", "deepseek-chat")))
+        self._deepseek_min_chars_var = tk.StringVar(self._win, value=str(d_cfg.get("polish_min_chars", 15)))
 
         # 上下文感知设置
-        self._ctx_enabled_var = tk.BooleanVar(value=bool(ctx_cfg.get("enabled", True)))
-        self._ctx_read_uia_var = tk.BooleanVar(value=bool(ctx_cfg.get("read_uia", True)))
-        self._ctx_memory_var = tk.BooleanVar(value=bool(ctx_cfg.get("use_session_memory", True)))
-        self._ctx_always_polish_var = tk.BooleanVar(value=bool(ctx_cfg.get("always_polish_with_context", True)))
-        self._ctx_max_chars_var = tk.StringVar(value=str(ctx_cfg.get("max_chars", 600)))
-        blacklist = ctx_cfg.get("privacy_blacklist", list(DEFAULT_PRIVACY_BLACKLIST))
-        self._ctx_blacklist_var = tk.StringVar(value=", ".join(str(x) for x in blacklist if str(x).strip()))
+        self._ctx_enabled_var = tk.BooleanVar(self._win, value=bool(ctx_cfg.get("enabled", True)))
+        self._ctx_read_uia_var = tk.BooleanVar(self._win, value=bool(ctx_cfg.get("read_uia", True)))
+        self._ctx_memory_var = tk.BooleanVar(self._win, value=bool(ctx_cfg.get("use_session_memory", True)))
+        self._ctx_always_polish_var = tk.BooleanVar(self._win, value=bool(ctx_cfg.get("always_polish_with_context", True)))
+        self._ctx_max_chars_var = tk.StringVar(self._win, value=str(ctx_cfg.get("max_chars", 600)))
 
         # 录音、剪贴板与外观
-        self._min_dur_var = tk.StringVar(value=str(data.get("min_duration_seconds", 0.4)))
-        self._max_dur_var = tk.StringVar(value=str(data.get("max_duration_seconds", 120)))
-        self._restore_delay_var = tk.StringVar(value=str(data.get("clipboard_restore_delay", 0.3)))
-        self._exclude_history_var = tk.BooleanVar(value=bool(data.get("exclude_from_clipboard_history", True)))
+        self._min_dur_var = tk.StringVar(self._win, value=str(data.get("min_duration_seconds", 0.4)))
+        self._max_dur_var = tk.StringVar(self._win, value=str(data.get("max_duration_seconds", 120)))
+        self._restore_delay_var = tk.StringVar(self._win, value=str(data.get("clipboard_restore_delay", 0.3)))
+        self._exclude_history_var = tk.BooleanVar(self._win, value=bool(data.get("exclude_from_clipboard_history", True)))
 
         self._position_var = tk.StringVar(
-            value=self._position_code_to_label(str(ui_cfg.get("position", "bottom_center")))
+            self._win, value=self._position_code_to_label(str(ui_cfg.get("position", "bottom_center")))
         )
-        self._opacity_var = tk.DoubleVar(value=float(ui_cfg.get("opacity", 0.94)))
-        self._opacity_label_var = tk.StringVar(value=f"{int(round(self._opacity_var.get() * 100))}%")
-        self._show_waveform_var = tk.BooleanVar(value=bool(ui_cfg.get("show_waveform", True)))
-        self._sound_enabled_var = tk.BooleanVar(value=bool(sound_cfg.get("enabled", True)))
+        self._opacity_var = tk.DoubleVar(self._win, value=float(ui_cfg.get("opacity", 0.94)))
+        self._opacity_label_var = tk.StringVar(self._win, value=f"{int(round(self._opacity_var.get() * 100))}%")
+        self._show_waveform_var = tk.BooleanVar(self._win, value=bool(ui_cfg.get("show_waveform", True)))
+        self._sound_enabled_var = tk.BooleanVar(self._win, value=bool(sound_cfg.get("enabled", True)))
 
         self._device_choices = _list_input_devices()
         current_dev = audio_cfg.get("device")
@@ -504,507 +372,400 @@ class SettingsWindow:
             if val == current_dev:
                 selected_label = lbl
                 break
+        else:
+            if isinstance(current_dev, int):
+                selected_label = f"[{current_dev}] 已保存的设备（当前未连接）"
+                self._device_choices.append((selected_label, current_dev))
         if isinstance(current_dev, str) and current_dev.strip():
             selected_label = current_dev
-        self._device_var = tk.StringVar(value=selected_label)
+        self._device_var = tk.StringVar(self._win, value=selected_label)
 
-    def _on_mousewheel(self, event: tk.Event) -> None:
-        if self._win is None or not self._win.winfo_exists():
-            return
-        # 若光标正停留在多行 Text 内，让 Text 自己滚动
-        if isinstance(event.widget, tk.Text):
-            return
-        self._scroll_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+    def _watch(self, var, callback):
+        self._traces.append((var, var.trace_add("write", callback)))
 
-    def _select_page(self, page_key: str) -> None:
+    def _unwatch(self, variables):
+        removed = {id(var) for var in variables}
+        remaining = []
+        for var, handle in self._traces:
+            if id(var) in removed:
+                var.trace_remove("write", handle)
+            else:
+                remaining.append((var, handle))
+        self._traces = remaining
+
+    def _watch_changes(self):
+        self._observed = {name: var.get() for name, var in vars(self).items()
+                          if name.endswith("_var") and name != "_opacity_label_var" and isinstance(var, tk.Variable)}
+        self._texts = (self._sys_prompt_text, self._verb_prompt_text, self._vocab_text, self._blacklist_text)
+        self._text_before = tuple(t.get("1.0", "end-1c") for t in self._texts)
+        for name in self._observed:
+            self._watch(getattr(self, name), self._mark_dirty)
+        for widget in self._texts:
+            widget.edit_modified(False)
+            widget.bind("<<Modified>>", self._text_edited)
+
+    def _text_edited(self, event):
+        if event.widget.edit_modified():
+            event.widget.edit_modified(False)
+            self._mark_dirty()
+
+    def _mark_dirty(self, *_):
+        if not self._win:
+            return
+        self._dirty = self._provider_forms.data() != self._provider_forms.initial_data or any(
+            getattr(self, k).get() != v for k, v in self._observed.items()
+        ) or any(
+            t.get("1.0", "end-1c") != old for t, old in zip(self._texts, self._text_before)
+        )
+        self._status.configure(text="有未保存的修改    Ctrl + S" if self._dirty else "Ctrl + S  保存设置",
+                               fg=JADE if self._dirty else SUB)
+
+    def _on_mousewheel(self, event):
+        if not isinstance(event.widget, tk.Text):
+            return self._scroll(event.delta)
+
+    def _scroll(self, delta):
+        canvas = self._scroll_canvas
+        height = max(1, self._inner.winfo_height())
+        if height > canvas.winfo_height():
+            top = canvas.yview()[0] - (delta / 120) * self._dp(56) / height
+            canvas.yview_moveto(top)
+        return "break"
+
+    def _keep_visible(self, event):
+        widget = event.widget
+        if not str(widget).startswith(str(self._inner) + "."):
+            return
+        canvas = self._scroll_canvas
+        y = widget.winfo_rooty() - canvas.winfo_rooty()
+        bottom = y + widget.winfo_height()
+        limit = canvas.winfo_height()
+        gap = self._dp(12)
+        delta = y - gap if y < gap else bottom - limit + gap if bottom > limit-gap else 0
+        if delta:
+            canvas.yview_moveto(canvas.yview()[0] + delta / max(1, self._inner.winfo_height()))
+
+    def _select_page(self, page_key: str):
+        self._mask_keys()
+        if self._active_page:
+            self._scroll_positions[self._active_page] = self._scroll_canvas.yview()[0]
+            self._pages[self._active_page].pack_forget()
         self._active_page = page_key
-        for key, frame in self._pages.items():
-            if key == page_key:
-                frame.pack(fill="both", expand=True)
+        self._heading.configure(text=_PAGES[page_key])
+        self._pages[page_key].pack(fill="x", padx=(self._dp(26), self._dp(22)))
+        for key, item in self._nav_buttons.items():
+            item.selected = key == page_key
+            item.redraw()
+        self._scroll_canvas.update_idletasks()
+        self._scroll_canvas.yview_moveto(self._scroll_positions.get(page_key, 0))
+
+    def _panel(self, parent, title, note="", action=None):
+        dp = self._dp
+        panel = Surface(parent, dp)
+        panel.pack(fill="x", pady=(0, dp(14)))
+        head = tk.Frame(panel.body, bg=CARD)
+        head.pack(fill="x", pady=(0, dp(8)))
+        if action:
+            label, fn = action
+            Control(head, dp, label, fn, "link", width=105, height=34).pack(side="right")
+        self._label(head, title, 12, True).pack(side="left")
+        if note:
+            self._hint(panel.body, note)
+        return panel.body
+
+    def _hint(self, parent, message):
+        label = self._label(parent, message, 9, fg=SUB, wrap=True)
+        label.pack(fill="x", pady=(self._dp(2), self._dp(5)))
+        return label
+
+    def _row(self, parent, label):
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill="x", pady=self._dp(5))
+        self._label(row, label).pack(side="left", padx=(0, self._dp(14)))
+        return row
+
+    def _field(self, parent, label, var, *, choices=None, readonly=False, secret=None, hint=None):
+        dp = self._dp
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill="x", pady=dp(5))
+        row.grid_columnconfigure(0, minsize=dp(113))
+        row.grid_columnconfigure(1, weight=1)
+        self._label(row, label).grid(row=0, column=0, sticky="w")
+        if choices is not None:
+            widget = ttk.Combobox(row, textvariable=var, values=choices, font=font(),
+                                  width=1, state="readonly" if readonly else "normal", style="VT.TCombobox")
+            widget.grid(row=0, column=1, sticky="ew")
+            widget.bind("<MouseWheel>", self._on_mousewheel)
+        else:
+            surface = Surface(row, dp, padding=(11, 8), radius=9, border=BORDER)
+            surface.grid(row=0, column=1, sticky="ew")
+            widget = tk.Entry(surface.body, textvariable=var, font=font(), width=1,
+                              relief="flat", bd=0, fg=INK, bg=CARD, insertbackground=JADE,
+                              selectbackground=JADE, selectforeground=CARD, show="●" if secret else "")
+            widget.pack(fill="x")
+            widget.bind("<FocusIn>", lambda e: surface.outline(JADE))
+            widget.bind("<FocusOut>", lambda e: surface.outline(BORDER))
+        if secret:
+            button = Control(row, dp, "显示", lambda: self._toggle_key(secret), "link", width=60, height=38)
+            button.grid(row=0, column=2, padx=(dp(4), 0))
+            self._keys[secret] = (widget, button)
+        self._fields[str(var)] = widget
+        if hint:
+            self._hint(parent, hint)
+        return widget
+
+    def _toggle(self, parent, title, var, note=""):
+        dp = self._dp
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill="x", pady=dp(7))
+        flip = lambda: var.set(not var.get())
+        button = Control(row, dp, title, flip, "switch", width=49, height=31, variable=var)
+        button.pack(side="right", padx=(dp(14), 0))
+        label = self._label(row, title, wrap=True)
+        label.pack(fill="x")
+        label.bind("<Button-1>", lambda e: flip())
+        label.configure(cursor="hand2")
+        if note:
+            self._label(row, note, 9, fg=SUB, wrap=True).pack(fill="x", pady=(dp(3), 0))
+        self._watch(var, lambda *_: button.redraw())
+
+    def _text(self, parent, value, height=6):
+        dp = self._dp
+        surface = Surface(parent, dp, padding=(10, 9), radius=10, border=BORDER)
+        surface.pack(fill="x", pady=dp(4))
+        widget = tk.Text(surface.body, height=height, width=1, wrap="char", font=font(),
+                         bg=CARD, fg=INK, insertbackground=JADE, selectbackground=JADE,
+                         selectforeground=CARD, undo=True, bd=0, highlightthickness=0,
+                         spacing1=dp(2), spacing3=dp(2))
+        scroll = ttk.Scrollbar(surface.body, style="VT.Vertical.TScrollbar", command=widget.yview)
+        widget.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        widget.pack(fill="x", expand=True)
+        widget.insert("1.0", value)
+        widget.edit_reset()
+        widget.bind("<FocusIn>", lambda e: surface.outline(JADE))
+        widget.bind("<FocusOut>", lambda e: surface.outline(BORDER))
+        widget.bind("<Tab>", lambda e: e.widget.tk_focusNext().focus_set() or "break")
+        widget.bind("<Shift-Tab>", lambda e: e.widget.tk_focusPrev().focus_set() or "break")
+        def scroll_text(event):
+            first, last = widget.yview()
+            if (event.delta > 0 and first <= 0) or (event.delta < 0 and last >= 1):
+                return self._scroll(event.delta)
+        widget.bind("<MouseWheel>", scroll_text)
+        return widget
+
+    def _build_models_page(self, parent):
+        dp = self._dp
+        panel = self._panel(parent, "转写服务", action=("＋ 新增供应商", lambda: self._provider_forms.add()))
+        cards = tk.Frame(panel, bg=CARD)
+        cards.pack(fill="x", padx=0)
+        self._key_vars = {name: getattr(self, f"_{name}_key_var") for name in _PROVIDERS}
+        for column, (key, (name, _)) in enumerate(_PROVIDERS.items()):
+            cards.columnconfigure(column, weight=1, uniform="service")
+            item = Control(cards, dp, name, lambda k=key: self._pick_provider(k), "choice", height=70)
+            item.grid(row=0, column=column, sticky="ew", padx=(0 if column == 0 else dp(8), 0))
+            self._providers[key] = item
+            self._watch(self._key_vars[key], lambda *_: self._show_key_status())
+
+        self._provider_forms = manager = ProviderForms(self, panel, _PROVIDERS)
+        for key, (_, env) in _PROVIDERS.items():
+            box = self._forms[key] = tk.Frame(panel, bg=CARD)
+            self._field(box, "API 密钥", self._key_vars[key], secret=key,
+                        hint=f"留空时读取 {env[0]}。在此输入的密钥会以明文保存到本机配置文件。")
+            tk.Frame(box, bg=LINE, height=dp(1)).pack(fill="x", pady=(dp(8), dp(2)))
+            manager.catalog_row(key, box)
+            if key == "deepseek":
+                manager.model_field(key, box, "润色模型", self._deepseek_chat_model_var, "text", ("deepseek-chat",))
+                self._field(box, "润色字数阈值", self._deepseek_min_chars_var,
+                            hint="语音识别使用固定接口。没有上下文时，超过该字数才会润色。")
+            elif key == "bailian":
+                manager.model_field(key, box, "语音模型", self._bailian_model_var, "audio", _BAILIAN_MODELS)
+                manager.model_field(key, box, "二段润色模型", self._bailian_polish_model_var, "text")
+                self._hint(box, "留空时只使用语音模型。填写后，智能润色模式可额外调用一次文本模型。")
+            else:
+                manager.model_field(key, box, "语音模型", self._gemini_model_var, "audio", _GEMINI_MODELS)
+            self._advanced(box, key)
+
+        modes = tk.Frame(self._panel(parent, "转写模式"), bg=CARD)
+        modes.pack(fill="x")
+        for i, (key, title, note) in enumerate((
+            ("smart", "智能润色", "去除口头禅，修正口误，补齐标点"),
+            ("verbatim", "忠实逐字", "保留原话，只补充必要标点"),
+        )):
+            modes.columnconfigure(i, weight=1, uniform="mode")
+            item = Control(modes, dp, title, lambda k=key: self._pick_mode(k), "choice",
+                           subtitle=note, height=72)
+            item.grid(row=0, column=i, sticky="ew", padx=(dp(8) if i else 0, 0))
+            self._modes[key] = item
+
+    def _advanced(self, box, key):
+        dp = self._dp
+        details = tk.Frame(box, bg=CARD)
+        def expand():
+            if details.winfo_manager():
+                details.pack_forget()
+                button.title = "接口与高级参数  ＋"
+            else:
+                details.pack(fill="x")
+                button.title = "收起参数  −"
+            button.redraw()
+
+        button = Control(box, dp, "接口与高级参数  ＋", expand, "link", width=150, height=36)
+        self._advanced_panels[key] = (details, button)
+        button.pack(anchor="w", pady=(dp(4), 0))
+        url = self._provider_forms.urls[key]
+        self._field(details, "接口地址", url)
+        Control(details, dp, "恢复官方接口", lambda: url.set(BASE_URLS[key]), "link", width=116,
+                height=34).pack(anchor="e")
+        if key == "bailian":
+            self._field(details, "语种提示", self._bailian_lang_var)
+
+    def _show_key_status(self):
+        for key, card in self._providers.items():
+            raw = self._key_vars[key].get().strip()
+            source = self._config.resolve_api_key(raw, _PROVIDERS[key][1])
+            if not source:
+                card.subtitle = "未找到环境变量" if raw else "待填写密钥"
+            elif not raw or raw.startswith("${"):
+                card.subtitle = "已读取环境变量"
+            else:
+                card.subtitle = "已填写密钥"
+            card.selected = key == self._provider_var.get()
+            card.redraw()
+
+    def _pick_provider(self, code: str):
+        self._mask_keys()
+        self._provider_var.set(code)
+        for key, frame in self._forms.items():
+            if key == code:
+                frame.pack(fill="x", pady=(self._dp(9), 0))
             else:
                 frame.pack_forget()
-        for key, (row, bar, lbl) in self._nav_buttons.items():
-            active = key == page_key
-            bg = _C_ACCENT_SOFT if active else _C_SIDEBAR
-            fg = _C_ACCENT if active else _C_TEXT_SEC
-            row.configure(bg=bg)
-            bar.configure(bg=_C_ACCENT if active else _C_SIDEBAR)
-            lbl.configure(bg=bg, fg=fg, font=(_FONT, 9, "bold" if active else "normal"))
-        self._scroll_canvas.yview_moveto(0.0)
+        self._show_key_status()
+        self._provider_forms.selected(code)
 
-    # ---- Page 1: 模型与密钥 ----
-
-    def _build_models_page(self, parent: tk.Frame) -> tk.Frame:
-        page = tk.Frame(parent, bg=_C_BG)
-
-        # 1. 可点击模型后端卡片
-        card_prov = self._make_card(page, "选择默认语音转写后端", "点击卡片即可切换当前使用的语音大模型服务")
-        grid = tk.Frame(card_prov, bg=_C_CARD)
-        grid.pack(fill="x")
-        for col in range(3):
-            grid.columnconfigure(col, weight=1, uniform="prov")
-
-        for col, (code, name, sub, tag, env_names) in enumerate(_PROVIDER_CARDS_META):
-            box = tk.Frame(
-                grid,
-                bg=_C_CARD,
-                highlightbackground=_C_BORDER,
-                highlightthickness=2,
-                padx=12,
-                pady=11,
-                cursor="hand2",
-            )
-            box.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 0))
-
-            top_row = tk.Frame(box, bg=_C_CARD, cursor="hand2")
-            top_row.pack(fill="x")
-            title_lbl = tk.Label(top_row, text=name, bg=_C_CARD, fg=_C_TEXT, font=(_FONT, 10, "bold"), cursor="hand2")
-            title_lbl.pack(side="left")
-            badge_lbl = tk.Label(
-                top_row, text="", bg=_C_CARD, fg=_C_ACCENT, font=(_FONT, 8, "bold"), cursor="hand2"
-            )
-            badge_lbl.pack(side="right")
-
-            sub_lbl = tk.Label(box, text=sub, bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 8), anchor="w", cursor="hand2")
-            sub_lbl.pack(fill="x", pady=(4, 2))
-            tag_lbl = tk.Label(box, text=tag, bg=_C_CARD, fg=_C_TEXT_MUTED, font=(_FONT, 8), anchor="w", cursor="hand2")
-            tag_lbl.pack(fill="x")
-
-            has_key = bool(self._config.get_api_key(code))
-            key_lbl = tk.Label(
-                box,
-                text="● 密钥已就绪" if has_key else "○ 待填入密钥",
-                bg=_C_CARD,
-                fg=_C_GREEN_FG if has_key else _C_TEXT_MUTED,
-                font=(_FONT, 8),
-                anchor="w",
-                cursor="hand2",
-            )
-            key_lbl.pack(fill="x", pady=(6, 0))
-
-            widgets = {
-                "box": box,
-                "top": top_row,
-                "title": title_lbl,
-                "badge": badge_lbl,
-                "sub": sub_lbl,
-                "tag": tag_lbl,
-                "key": key_lbl,
-            }
-            self._provider_card_widgets[code] = widgets
-            for w in widgets.values():
-                w.bind("<Button-1>", lambda _e, c=code: self._pick_provider(c))
-
-        # 2. 各平台 API Key 与模型参数
-        card_keys = self._make_card(
-            page,
-            "API 密钥与模型配置",
-            "留空时自动读取 .env 或系统环境变量；在此填入后点击“保存并生效”会持久化到 config.yaml",
-        )
-        card_keys.columnconfigure(1, weight=1)
-
-        self._add_secret_row(card_keys, 0, "DeepSeek Key", self._deepseek_key_var, ("DEEPSEEK_API_KEY",))
-        tk.Label(card_keys, text="润色触发阈值", bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 9)).grid(
-            row=1, column=0, sticky="w", pady=(3, 12)
-        )
-        ds_sub = tk.Frame(card_keys, bg=_C_CARD)
-        ds_sub.grid(row=1, column=1, columnspan=3, sticky="w", padx=(8, 0), pady=(3, 12))
-        w_min, _ = self._make_entry(ds_sub, self._deepseek_min_chars_var, width=6)
-        w_min.pack(side="left")
-        tk.Label(
-            ds_sub,
-            text=" 字（无上下文时超过该字数才调用 deepseek-chat；有上下文时短句默认也会纠偏）",
-            bg=_C_CARD,
-            fg=_C_TEXT_MUTED,
-            font=(_FONT, 8),
-        ).pack(side="left", padx=(8, 0))
-
-        self._add_secret_row(card_keys, 2, "阿里云百炼 Key", self._bailian_key_var, ("DASHSCOPE_API_KEY", "BAILIAN_API_KEY"))
-        tk.Label(card_keys, text="百炼模型名", bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 9)).grid(
-            row=3, column=0, sticky="w", pady=(3, 12)
-        )
-        b_row = tk.Frame(card_keys, bg=_C_CARD)
-        b_row.grid(row=3, column=1, columnspan=3, sticky="w", padx=(8, 0), pady=(3, 12))
-        ttk.Combobox(
-            b_row,
-            textvariable=self._bailian_model_var,
-            values=_BAILIAN_MODELS,
-            width=28,
-            style="Modern.TCombobox",
-        ).pack(side="left")
-        tk.Label(
-            b_row,
-            text="  提示：qwen3-asr-flash 通常更快",
-            bg=_C_CARD,
-            fg=_C_TEXT_MUTED,
-            font=(_FONT, 8),
-        ).pack(side="left")
-
-        self._add_secret_row(card_keys, 4, "Google Gemini Key", self._gemini_key_var, ("GEMINI_API_KEY", "GOOGLE_API_KEY"))
-        tk.Label(card_keys, text="Gemini 模型名", bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 9)).grid(
-            row=5, column=0, sticky="w", pady=(3, 2)
-        )
-        g_row = tk.Frame(card_keys, bg=_C_CARD)
-        g_row.grid(row=5, column=1, columnspan=3, sticky="w", padx=(8, 0), pady=(3, 2))
-        ttk.Combobox(
-            g_row,
-            textvariable=self._gemini_model_var,
-            values=_GEMINI_MODELS,
-            width=28,
-            style="Modern.TCombobox",
-        ).pack(side="left")
-        tk.Label(
-            g_row,
-            text="  推荐 gemini-helium 或 gemini-transcribe-1",
-            bg=_C_CARD,
-            fg=_C_TEXT_MUTED,
-            font=(_FONT, 8),
-        ).pack(side="left")
-
-        # 3. 转写模式、快捷键与开机自启
-        card_ctrl = self._make_card(page, "触发方式与启动偏好", "配置按住说话热键、润色模式及 Windows 自启")
-
-        mode_grid = tk.Frame(card_ctrl, bg=_C_CARD)
-        mode_grid.pack(fill="x", pady=(0, 12))
-        mode_grid.columnconfigure(0, weight=1, uniform="mode")
-        mode_grid.columnconfigure(1, weight=1, uniform="mode")
-
-        for col, (mcode, mtitle, mdesc) in enumerate(
-            (
-                ("smart", "智能润色模式", "自动去口癖、改口修正、标点与上下文同音纠偏"),
-                ("verbatim", "忠实逐字模式", "尽量原样保留口语内容，仅补全基础标点"),
-            )
-        ):
-            mbox = tk.Frame(
-                mode_grid,
-                bg=_C_CARD,
-                highlightbackground=_C_BORDER,
-                highlightthickness=2,
-                padx=12,
-                pady=9,
-                cursor="hand2",
-            )
-            mbox.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 10, 0))
-            mt = tk.Label(mbox, text=mtitle, bg=_C_CARD, fg=_C_TEXT, font=(_FONT, 9, "bold"), anchor="w", cursor="hand2")
-            mt.pack(fill="x")
-            md = tk.Label(mbox, text=mdesc, bg=_C_CARD, fg=_C_TEXT_MUTED, font=(_FONT, 8), anchor="w", cursor="hand2")
-            md.pack(fill="x", pady=(2, 0))
-            self._mode_card_widgets[mcode] = {"box": mbox, "title": mt, "desc": md}
-            for w in (mbox, mt, md):
-                w.bind("<Button-1>", lambda _e, m=mcode: self._pick_mode(m))
-
-        hk_row = tk.Frame(card_ctrl, bg=_C_CARD)
-        hk_row.pack(fill="x", pady=(0, 8))
-        tk.Label(hk_row, text="按住说话快捷键：", bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 9)).pack(side="left")
-        ttk.Combobox(
-            hk_row,
-            textvariable=self._hotkey_var,
-            values=_HOTKEY_PRESETS,
-            width=14,
-            style="Modern.TCombobox",
-        ).pack(side="left", padx=(6, 12))
-        self._make_checkbox(
-            hk_row,
-            "拦截单键默认行为（防右 Alt 激活菜单 / F2 触发重命名）",
-            self._suppress_hotkey_var,
-        ).pack(side="left")
-
-        self._make_checkbox(
-            card_ctrl,
-            "跟随 Windows 开机自动启动（自动管理 shell:startup 快捷方式）",
-            self._autostart_var,
-        ).pack(anchor="w")
-
-        return page
-
-    def _add_secret_row(
-        self,
-        parent: tk.Frame,
-        row: int,
-        label: str,
-        var: tk.StringVar,
-        env_names: tuple[str, ...],
-    ) -> None:
-        tk.Label(parent, text=label, bg=_C_CARD, fg=_C_TEXT, font=(_FONT, 9)).grid(row=row, column=0, sticky="w", pady=4)
-        wrap, entry = self._make_entry(parent, var, show="•", width=34)
-        wrap.grid(row=row, column=1, sticky="ew", padx=(8, 6), pady=4)
-
-        shown = tk.BooleanVar(value=False)
-
-        def toggle() -> None:
-            nxt = not shown.get()
-            shown.set(nxt)
-            entry.configure(show="" if nxt else "•")
-            btn.configure(text="隐藏" if nxt else "显示")
-
-        btn = self._make_button(parent, "显示", toggle, variant="secondary", padx=10, pady=5)
-        btn.grid(row=row, column=2, sticky="w", padx=(0, 8), pady=4)
-
-        env_present = any(bool(os.getenv(n, "").strip()) for n in env_names)
-        if env_present:
-            tk.Label(
-                parent,
-                text="✓ 环境变量已就绪",
-                bg=_C_GREEN_BG,
-                fg=_C_GREEN_FG,
-                font=(_FONT, 8, "bold"),
-                padx=7,
-                pady=3,
-            ).grid(row=row, column=3, sticky="w", pady=4)
-        else:
-            tk.Label(
-                parent,
-                text=env_names[0],
-                bg=_C_TAG_BG,
-                fg=_C_TEXT_MUTED,
-                font=(_FONT, 8),
-                padx=7,
-                pady=3,
-            ).grid(row=row, column=3, sticky="w", pady=4)
-
-    def _pick_provider(self, code: str) -> None:
-        self._provider_var.set(code)
-        self._refresh_provider_cards()
-
-    def _refresh_provider_cards(self) -> None:
-        cur = self._provider_var.get()
-        for code, widgets in self._provider_card_widgets.items():
-            selected = code == cur
-            bg = _C_ACCENT_SOFT if selected else _C_CARD
-            border = _C_ACCENT if selected else _C_BORDER
-            widgets["box"].configure(bg=bg, highlightbackground=border)  # type: ignore[call-arg]
-            widgets["top"].configure(bg=bg)  # type: ignore[call-arg]
-            widgets["title"].configure(bg=bg, fg=_C_ACCENT if selected else _C_TEXT)  # type: ignore[call-arg]
-            widgets["badge"].configure(bg=bg, text="✓ 当前" if selected else "")  # type: ignore[call-arg]
-            widgets["sub"].configure(bg=bg)  # type: ignore[call-arg]
-            widgets["tag"].configure(bg=bg)  # type: ignore[call-arg]
-            widgets["key"].configure(bg=bg)  # type: ignore[call-arg]
-
-    def _pick_mode(self, mode: str) -> None:
+    def _pick_mode(self, mode: str):
         self._mode_var.set(mode)
-        self._refresh_mode_cards()
+        for name, card in self._modes.items():
+            card.selected = name == mode
+            card.redraw()
 
-    def _refresh_mode_cards(self) -> None:
-        cur = self._mode_var.get()
-        for code, widgets in self._mode_card_widgets.items():
-            selected = code == cur
-            bg = _C_ACCENT_SOFT if selected else _C_CARD
-            border = _C_ACCENT if selected else _C_BORDER
-            widgets["box"].configure(bg=bg, highlightbackground=border)  # type: ignore[call-arg]
-            widgets["title"].configure(bg=bg, fg=_C_ACCENT if selected else _C_TEXT)  # type: ignore[call-arg]
-            widgets["desc"].configure(bg=bg)  # type: ignore[call-arg]
+    def _toggle_key(self, provider):
+        widget, button = self._keys[provider]
+        show = bool(widget.cget("show"))
+        self._mask_keys()
+        if show:
+            widget.configure(show="")
+            button.title = "隐藏"
+            button.redraw()
 
-    # ---- Page 2: 上下文感知与个人词库 ----
+    def _mask_keys(self):
+        for widget, button in self._keys.values():
+            if not widget.cget("show"):
+                widget.configure(show="●")
+                button.title = "显示"
+                button.redraw()
 
-    def _build_context_page(self, parent: tk.Frame) -> tk.Frame:
-        page = tk.Frame(parent, bg=_C_BG)
+    def _on_focus_out(self, event):
+        if event.widget == self._win:
+            self._mask_keys()
 
-        card_ctx = self._make_card(
-            page,
-            "智能上下文感知（同音词纠偏 · 轻量稳妥版）",
-            "按住录音期间后台静默读取当前对话框与近期语音记忆，让“见在 / 违在”等特定译法与专业术语准确上屏",
-        )
-        self._make_checkbox(card_ctx, "启用上下文感知纠错（总开关）", self._ctx_enabled_var).pack(anchor="w", pady=2)
-        self._make_checkbox(
-            card_ctx,
-            "通过 Windows UI Automation 无感读取当前对话框内容与输入框草稿（零剪贴板污染）",
-            self._ctx_read_uia_var,
-        ).pack(anchor="w", pady=2)
-        self._make_checkbox(
-            card_ctx,
-            "启用近期转写滚动记忆（纯内存保留同窗口 5 分钟内最近 6 条转写，永不落盘）",
-            self._ctx_memory_var,
-        ).pack(anchor="w", pady=2)
-        self._make_checkbox(
-            card_ctx,
-            "捕获到上下文时，DeepSeek 对短句（≤15字）也执行一次同音词纠偏",
-            self._ctx_always_polish_var,
-        ).pack(anchor="w", pady=(2, 10))
+    def _build_input_page(self, parent):
+        panel = self._panel(parent, "按住说话", "选择预设，或输入组合键，如 ctrl+alt。按下开始录音，松开后转写。")
+        self._field(panel, "全局快捷键", self._hotkey_var, choices=_HOTKEY_PRESETS)
+        self._toggle(panel, "拦截单键快捷键", self._suppress_hotkey_var, "避免触发原有按键功能。组合键仍交给系统处理。")
+        self._toggle(panel, "登录 Windows 时启动", self._autostart_var)
+        audio = self._panel(parent, "录音")
+        self._field(audio, "麦克风", self._device_var, choices=[d[0] for d in self._device_choices])
+        self._field(audio, "最短时长（秒）", self._min_dur_var)
+        self._field(audio, "最长时长（秒）", self._max_dur_var,
+                    hint="短于最短时长的误触会丢弃，达到最长时长时会自动结束并转写。")
+        paste = self._panel(parent, "自动粘贴")
+        self._field(paste, "恢复延迟（秒）", self._restore_delay_var,
+                    hint="粘贴后恢复原剪贴板内容。目标软件响应较慢时可适当增加延迟。")
+        self._toggle(paste, "排除剪贴板历史记录", self._exclude_history_var,
+                     "请求 Windows 不将临时转写文本加入 Win + V 历史。")
 
-        len_row = tk.Frame(card_ctx, bg=_C_CARD)
-        len_row.pack(fill="x", pady=(0, 10))
-        tk.Label(len_row, text="上下文最大截取字符数：", bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 9)).pack(side="left")
-        w_max, _ = self._make_entry(len_row, self._ctx_max_chars_var, width=8)
-        w_max.pack(side="left", padx=(6, 8))
-        tk.Label(
-            len_row,
-            text="字（建议 400 ~ 800，兼顾准确率与速度）",
-            bg=_C_CARD,
-            fg=_C_TEXT_MUTED,
-            font=(_FONT, 8),
-        ).pack(side="left")
+    def _build_context_page(self, parent):
+        panel = self._panel(parent, "上下文纠偏", "屏幕文字、近期转写和个人词库可作为纠偏参考，随请求交给所选服务。")
+        self._toggle(panel, "使用上下文", self._ctx_enabled_var)
+        self._toggle(panel, "读取当前输入框与附近文字", self._ctx_read_uia_var,
+                     "通过 Windows 辅助功能读取可访问文本，跳过密码框。")
+        self._toggle(panel, "参考同一窗口的近期转写", self._ctx_memory_var, "仅保存在内存中。")
+        self._toggle(panel, "有上下文时也润色短句", self._ctx_always_polish_var)
+        self._field(panel, "最多参考字数", self._ctx_max_chars_var, hint="可设置 100 至 3000 字，默认 600 字。")
+        privacy = self._panel(parent, "隐私黑名单",
+                              "窗口标题或进程名包含这些词时，跳过上下文读取。用逗号或换行分隔。",
+                              ("恢复默认", self._reset_blacklist))
+        blacklist = self._config.context_config.get("privacy_blacklist", DEFAULT_PRIVACY_BLACKLIST)
+        self._blacklist_text = self._text(privacy, ", ".join(x for x in blacklist if x.strip()), height=3)
+        vocab = self._panel(parent, "个人词库", "每行输入一个常用人名、地名或专业术语。")
+        self._vocab_text = self._text(vocab, "\n".join(self._config.custom_vocabulary), height=7)
 
-        bl_head = tk.Frame(card_ctx, bg=_C_CARD)
-        bl_head.pack(fill="x", pady=(2, 4))
-        tk.Label(
-            bl_head,
-            text="隐私黑名单关键词（命中窗口标题或进程名时自动跳过读取，密码框始终强制跳过）：",
-            bg=_C_CARD,
-            fg=_C_TEXT_SEC,
-            font=(_FONT, 8),
-        ).pack(side="left")
-        self._make_button(
-            bl_head,
-            "恢复默认",
-            lambda: self._ctx_blacklist_var.set(", ".join(DEFAULT_PRIVACY_BLACKLIST)),
-            variant="secondary",
-            padx=8,
-            pady=2,
-        ).pack(side="right")
+    def _build_prompts_page(self, parent):
+        smart = self._panel(parent, "智能润色", "用于去除口头禅、调整措辞和标点。",
+                            ("恢复默认", self._reset_system_prompt))
+        self._sys_prompt_text = self._text(smart, str(self._config.data["system_prompt"]), 8)
+        verbatim = self._panel(parent, "忠实逐字", "保留说话时的用词和顺序，适用于访谈、引用等场景。",
+                               ("恢复默认", self._reset_verbatim_prompt))
+        self._verb_prompt_text = self._text(verbatim, str(self._config.data["verbatim_prompt"]), 5)
 
-        w_bl, _ = self._make_entry(card_ctx, self._ctx_blacklist_var, width=60)
-        w_bl.pack(fill="x")
+    def _build_appearance_page(self, parent):
+        dp = self._dp
+        action = ("预览效果", self._on_preview_capsule) if self._on_preview_capsule else None
+        panel = self._panel(parent, "悬浮提示条", action=action)
+        stage = Surface(panel, dp, padding=(8, 8), radius=12, border=BACKGROUND, fill=BACKGROUND)
+        stage.pack(fill="x", pady=(0, dp(8)))
+        self._stage = tk.Canvas(stage.body, width=1, height=dp(140), bg=BACKGROUND, bd=0, highlightthickness=0)
+        self._stage.pack(fill="x")
+        self._stage.bind("<Configure>", self._draw_preview)
+        self._field(panel, "显示位置", self._position_var, choices=[lbl for _, lbl in _POSITION_CHOICES], readonly=True)
+        row = self._row(panel, "不透明度")
+        value = self._label(row, "", 10, True, JADE)
+        value.configure(textvariable=self._opacity_label_var)
+        value.pack(side="right", padx=(dp(12), 0))
+        self._opacity_scale = OpacityScale(row, dp, self._opacity_var)
+        self._opacity_scale.pack(fill="x", padx=(dp(32), 0), pady=dp(2))
+        self._toggle(panel, "显示实时音量波形", self._show_waveform_var)
+        for var in (self._position_var, self._opacity_var, self._show_waveform_var):
+            self._watch(var, self._draw_preview)
+        audio = self._panel(parent, "提示音")
+        self._toggle(audio, "播放提示音", self._sound_enabled_var, "开始录音、结束录音和转写失败时发声。")
 
-        # 个人专属词库
-        card_vocab = self._make_card(
-            page,
-            "个人词库 / 热词表",
-            "每行填写一个专有名词、自造译名、人名或英文术语（例如：见在、违在、presence、absence、FastAPI）",
-        )
-        v_wrap, self._vocab_text = self._make_text_area(card_vocab, height=9)
-        v_wrap.pack(fill="both", expand=True)
-        vocab = [str(w).strip() for w in self._config.data.get("custom_vocabulary", []) if str(w).strip()]
-        self._vocab_text.insert("1.0", "\n".join(vocab))
+    def draft_appearance(self) -> dict:
+        return dict(position=self._position_label_to_code(self._position_var.get()),
+                    opacity=round(float(self._opacity_var.get()), 2),
+                    show_waveform=self._show_waveform_var.get())
 
-        return page
+    def _draw_preview(self, *_):
+        dp, canvas = self._dp, self._stage
+        draft = self.draft_appearance()
+        self._opacity_label_var.set(f"{round(draft['opacity'] * 100)}%")
+        canvas.delete("all")
+        w, h = canvas.winfo_width(), canvas.winfo_height()
+        if w <= 1:
+            return
+        length, height = dp(230 if draft["show_waveform"] else 178), dp(50)
+        pos = draft["position"]
+        x = (w-length)/2 if pos.endswith("center") else w-length-dp(16)
+        y = dp(14) if pos.startswith("top") else h-height-dp(14)
+        cy = y + height/2
+        alpha = draft["opacity"]
+        def blend(hex_color):
+            return "#" + "".join(f"{round(int(hex_color[i:i+2], 16)*alpha + (1-alpha)*244):02x}"
+                                 for i in (1, 3, 5))
+        rounded(canvas, x, y, length, height, height/2, blend(INK))
+        r = dp(5)
+        canvas.create_oval(x+dp(21)-r, cy-r, x+dp(21)+r, cy+r, fill=blend("#FF704D"), outline="")
+        canvas.create_text(x+dp(37), cy, text="正在聆听", anchor="w", fill=CARD, font=font(11, True))
+        canvas.create_text(x+dp(118), cy, text="0:08", anchor="w", fill=blend("#D4DFE1"), font=font(10))
+        if draft["show_waveform"]:
+            for i, n in enumerate((6, 12, 19, 10, 7)):
+                px = x + dp(171 + i*8)
+                canvas.create_line(px, cy-dp(n/2), px, cy+dp(n/2), fill=blend(MINT), width=dp(3), capstyle="round")
 
-    # ---- Page 3: 润色提示词 ----
-
-    def _build_prompts_page(self, parent: tk.Frame) -> tk.Frame:
-        page = tk.Frame(parent, bg=_C_BG)
-
-        card_sys = self._make_card(page, "智能润色 System Prompt", "决定模型如何去口癖、修正中途改口与排版标点")
-        s_bar = tk.Frame(card_sys, bg=_C_CARD)
-        s_bar.pack(fill="x", pady=(0, 6))
-        self._make_button(s_bar, "恢复默认提示词", self._reset_system_prompt, variant="secondary", padx=10, pady=4).pack(
-            side="right"
-        )
-        sw, self._sys_prompt_text = self._make_text_area(card_sys, height=10)
-        sw.pack(fill="both", expand=True)
-        self._sys_prompt_text.insert("1.0", str(self._config.data.get("system_prompt", DEFAULT_SYSTEM_PROMPT)))
-
-        card_verb = self._make_card(page, "忠实逐字模式 Prompt", "切换为“忠实逐字模式”时使用的转写指令")
-        v_bar = tk.Frame(card_verb, bg=_C_CARD)
-        v_bar.pack(fill="x", pady=(0, 6))
-        self._make_button(v_bar, "恢复默认", self._reset_verbatim_prompt, variant="secondary", padx=10, pady=4).pack(
-            side="right"
-        )
-        vw, self._verb_prompt_text = self._make_text_area(card_verb, height=4)
-        vw.pack(fill="x")
-        self._verb_prompt_text.insert("1.0", str(self._config.data.get("verbatim_prompt", DEFAULT_VERBATIM_PROMPT)))
-
-        return page
-
-    # ---- Page 4: 录音、外观与高级 ----
-
-    def _build_appearance_page(self, parent: tk.Frame) -> tk.Frame:
-        page = tk.Frame(parent, bg=_C_BG)
-
-        # 悬浮胶囊外观
-        card_ui = self._make_card(page, "悬浮状态胶囊与轻提示音", "采用 Windows 分层玻璃拟态渲染，支持柔和阴影与动态声波，绝不抢占焦点")
-        row1 = tk.Frame(card_ui, bg=_C_CARD)
-        row1.pack(fill="x", pady=(0, 10))
-        tk.Label(row1, text="显示位置：", bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 9)).pack(side="left")
-        ttk.Combobox(
-            row1,
-            textvariable=self._position_var,
-            values=[lbl for _, lbl in _POSITION_CHOICES],
-            state="readonly",
-            width=18,
-            style="Modern.TCombobox",
-        ).pack(side="left", padx=(6, 22))
-
-        tk.Label(row1, text="不透明度：", bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 9)).pack(side="left")
-        ttk.Scale(
-            row1,
-            from_=0.45,
-            to=1.0,
-            variable=self._opacity_var,
-            length=130,
-            style="Modern.Horizontal.TScale",
-            command=lambda val: self._opacity_label_var.set(f"{int(round(float(val) * 100))}%"),
-        ).pack(side="left", padx=(6, 6))
-        tk.Label(row1, textvariable=self._opacity_label_var, bg=_C_CARD, fg=_C_ACCENT, font=(_FONT, 9, "bold")).pack(
-            side="left"
-        )
-
-        row2 = tk.Frame(card_ui, bg=_C_CARD)
-        row2.pack(fill="x")
-        self._make_checkbox(row2, "录音时显示动态圆角声波条", self._show_waveform_var).pack(side="left", padx=(0, 18))
-        self._make_checkbox(row2, "开始 / 结束录音轻提示音 (winsound)", self._sound_enabled_var).pack(side="left")
-        if self._on_preview_capsule is not None:
-            self._make_button(
-                row2, "预览效果", self._on_preview_capsule, variant="soft", padx=12, pady=4
-            ).pack(side="right")
-
-        # 麦克风与剪贴板
-        card_rec = self._make_card(page, "麦克风与剪贴板行为", "防误触时长过滤与粘贴后自动还原剪贴板")
-        dev_row = tk.Frame(card_rec, bg=_C_CARD)
-        dev_row.pack(fill="x", pady=(0, 10))
-        tk.Label(dev_row, text="麦克风设备：", bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 9)).pack(side="left")
-        ttk.Combobox(
-            dev_row,
-            textvariable=self._device_var,
-            values=[lbl for lbl, _ in self._device_choices],
-            width=46,
-            style="Modern.TCombobox",
-        ).pack(side="left", padx=(6, 0), fill="x", expand=True)
-
-        num_row = tk.Frame(card_rec, bg=_C_CARD)
-        num_row.pack(fill="x", pady=(0, 8))
-        for lbl_text, var in (
-            ("防误触最短(秒)：", self._min_dur_var),
-            ("最大录音(秒)：", self._max_dur_var),
-            ("剪贴板恢复延迟(秒)：", self._restore_delay_var),
-        ):
-            tk.Label(num_row, text=lbl_text, bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 9)).pack(side="left")
-            w_e, _ = self._make_entry(num_row, var, width=6)
-            w_e.pack(side="left", padx=(4, 14))
-
-        self._make_checkbox(
-            card_rec,
-            "临时粘贴文本时不写入 Windows 11 剪贴板历史 (Win+V)",
-            self._exclude_history_var,
-        ).pack(anchor="w")
-
-        # 后端高级地址
-        card_adv = self._make_card(page, "后端高级接口参数", "自定义代理网关或二段润色模型（一般保持默认即可）")
-        card_adv.columnconfigure(1, weight=1)
-        card_adv.columnconfigure(3, weight=1)
-
-        tk.Label(card_adv, text="百炼 Base URL", bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 9)).grid(
-            row=0, column=0, sticky="w", pady=4
-        )
-        wb, _ = self._make_entry(card_adv, self._bailian_base_url_var, width=42)
-        wb.grid(row=0, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=4)
-
-        tk.Label(card_adv, text="百炼语种提示", bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 9)).grid(
-            row=1, column=0, sticky="w", pady=4
-        )
-        wl, _ = self._make_entry(card_adv, self._bailian_lang_var, width=12)
-        wl.grid(row=1, column=1, sticky="ew", padx=(8, 14), pady=4)
-
-        tk.Label(card_adv, text="百炼二段润色模型", bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 9)).grid(
-            row=1, column=2, sticky="w", pady=4
-        )
-        wp, _ = self._make_entry(card_adv, self._bailian_polish_model_var, width=18)
-        wp.grid(row=1, column=3, sticky="ew", padx=(8, 0), pady=4)
-
-        tk.Label(card_adv, text="DeepSeek URL", bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 9)).grid(
-            row=2, column=0, sticky="w", pady=4
-        )
-        wd, _ = self._make_entry(card_adv, self._deepseek_base_url_var, width=22)
-        wd.grid(row=2, column=1, sticky="ew", padx=(8, 14), pady=4)
-
-        tk.Label(card_adv, text="DeepSeek 润色模型", bg=_C_CARD, fg=_C_TEXT_SEC, font=(_FONT, 9)).grid(
-            row=2, column=2, sticky="w", pady=4
-        )
-        wc, _ = self._make_entry(card_adv, self._deepseek_chat_model_var, width=18)
-        wc.grid(row=2, column=3, sticky="ew", padx=(8, 0), pady=4)
-
-        return page
-
-    # ---- 工具方法与保存 ----
+    def _reset_blacklist(self) -> None:
+        self._blacklist_text.replace("1.0", "end-1c", ", ".join(DEFAULT_PRIVACY_BLACKLIST))
 
     def _reset_system_prompt(self) -> None:
         self._sys_prompt_text.delete("1.0", "end")
@@ -1035,25 +796,70 @@ class SettingsWindow:
                 return val
         return selected or None
 
-    def _save_and_apply(self) -> None:
+    def _invalid(self, page, variable, reason):
+        self._select_page(page)
+        widget = self._fields.get(str(variable))
+        if widget:
+            widget.focus_set()
+            widget.selection_range(0, "end")
+        messagebox.showerror("请检查设置", reason, parent=self._win)
+
+    def _save_and_apply(self):
         hotkey_str = self._hotkey_var.get().strip().lower()
+        if not hotkey_str:
+            return self._invalid("input", self._hotkey_var, "请填写按住说话的快捷键。")
         try:
             parse_hotkey_spec(hotkey_str)
         except ValueError as exc:
-            messagebox.showerror("快捷键无效", str(exc), parent=self._win)
-            return
+            return self._invalid("input", self._hotkey_var, str(exc))
 
-        try:
-            min_dur = max(0.05, float(self._min_dur_var.get().strip()))
-            max_dur = max(5.0, float(self._max_dur_var.get().strip()))
-            restore_delay = max(0.0, float(self._restore_delay_var.get().strip()))
-            polish_min_chars = max(0, int(self._deepseek_min_chars_var.get().strip()))
-            ctx_max_chars = max(100, min(3000, int(self._ctx_max_chars_var.get().strip())))
-        except ValueError:
-            messagebox.showerror("参数格式错误", "时长、延迟、字数阈值与上下文长度必须为有效数字。", parent=self._win)
-            return
+        values = []
+        for page, var, parse, low, high, reason in (
+            ("input", self._min_dur_var, float, 0.05, math.inf, "最短录音时长至少为 0.05 秒。"),
+            ("input", self._max_dur_var, float, 5, math.inf, "最长录音时长至少为 5 秒。"),
+            ("input", self._restore_delay_var, float, 0, math.inf, "剪贴板恢复延迟必须为非负秒数。"),
+            ("models", self._deepseek_min_chars_var, int, 0, math.inf, "润色字数阈值必须是非负整数。"),
+            ("context", self._ctx_max_chars_var, int, 100, 3000, "上下文字数必须是 100 至 3000 的整数。"),
+        ):
+            try:
+                value = parse(var.get().strip())
+                if not math.isfinite(value) or not low <= value <= high:
+                    raise ValueError
+            except (ValueError, OverflowError):
+                if page == "models":
+                    self._pick_provider("deepseek")
+                return self._invalid(page, var, reason)
+            values.append(value)
+        min_dur, max_dur, restore_delay, polish_min_chars, ctx_max_chars = values
+        if min_dur >= max_dur:
+            return self._invalid("input", self._min_dur_var, "最短录音时长必须小于最长录音时长。")
 
-        data = self._config.data
+        profiles = self._provider_forms.validate()
+        if profiles is None:
+            return
+        addresses = {}
+        for provider in _PROVIDERS:
+            field = self._provider_forms.urls[provider]
+            url = field.get().strip()
+            initial_url = self._initial["providers"][provider].get("base_url")
+            try:
+                addresses[provider] = url if url and url == initial_url else normalized_base(provider, url)
+            except ValueError as exc:
+                self._pick_provider(provider)
+                panel, button = self._advanced_panels[provider]
+                if not panel.winfo_manager():
+                    button.invoke()
+                return self._invalid("models", field, str(exc))
+
+        # 托盘支持在本窗口打开时切换这三项。其他外部改动不应被旧表单覆盖。
+        expected = copy.deepcopy(self._initial)
+        for name in ("provider", "mode"):
+            expected[name] = self._config.data[name]
+        expected["context"]["enabled"] = self._config.data["context"]["enabled"]
+        if expected != self._config.data:
+            messagebox.showerror("配置已更新", "请关闭并重新打开设置，以免覆盖外部更改。", parent=self._win)
+            return
+        data = copy.deepcopy(self._config.data)
         data["provider"] = self._provider_var.get()
         data["mode"] = self._mode_var.get()
         data["hotkey"] = hotkey_str
@@ -1083,35 +889,48 @@ class SettingsWindow:
         ctx_cfg["use_session_memory"] = bool(self._ctx_memory_var.get())
         ctx_cfg["always_polish_with_context"] = bool(self._ctx_always_polish_var.get())
         ctx_cfg["max_chars"] = ctx_max_chars
-        raw_bl = self._ctx_blacklist_var.get().replace("，", ",")
+        raw_bl = self._blacklist_text.get("1.0", "end-1c").replace("，", ",").replace("\n", ",")
         ctx_cfg["privacy_blacklist"] = [tok.strip() for tok in raw_bl.split(",") if tok.strip()]
 
         providers = data.setdefault("providers", {})
+        for name in self._provider_forms.original:
+            providers.pop(name, None)
+        providers.update(profiles)
         b_cfg = providers.setdefault("bailian", {})
         b_cfg["api_key"] = self._bailian_key_var.get().strip()
         b_cfg["model"] = self._bailian_model_var.get().strip() or "qwen-audio-3.1-asr-flash"
-        b_cfg["base_url"] = self._bailian_base_url_var.get().strip() or "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        b_cfg["base_url"] = addresses["bailian"]
         b_cfg["language"] = self._bailian_lang_var.get().strip()
         b_cfg["polish_model"] = self._bailian_polish_model_var.get().strip()
 
         g_cfg = providers.setdefault("gemini", {})
         g_cfg["api_key"] = self._gemini_key_var.get().strip()
+        g_cfg["base_url"] = addresses["gemini"]
         g_cfg["model"] = self._gemini_model_var.get().strip() or "gemini-helium"
 
         d_cfg = providers.setdefault("deepseek", {})
         d_cfg["api_key"] = self._deepseek_key_var.get().strip()
-        d_cfg["base_url"] = self._deepseek_base_url_var.get().strip() or "https://api.deepseek.com"
+        d_cfg["base_url"] = addresses["deepseek"]
         d_cfg["chat_model"] = self._deepseek_chat_model_var.get().strip() or "deepseek-chat"
         d_cfg["polish_min_chars"] = polish_min_chars
 
+        # 只覆盖本次明确修改的值。保留打开窗口后经托盘修改的运行选项。
+        latest = self._config.data
+        for name in ("provider", "mode"):
+            if data[name] == self._initial[name] and (name != "provider" or latest[name] in providers):
+                data[name] = latest[name]
+        if ctx_cfg["enabled"] == self._initial["context"]["enabled"]:
+            ctx_cfg["enabled"] = latest["context"]["enabled"]
         try:
+            self._config.data = data
             self._config.save()
         except Exception as exc:
+            self._config.data = latest
             messagebox.showerror("保存失败", f"写入配置文件失败：\n{exc}", parent=self._win)
             return
 
         desired_autostart = bool(self._autostart_var.get())
-        if desired_autostart != is_autostart_enabled():
+        if desired_autostart != self._initial_autostart and desired_autostart != is_autostart_enabled():
             ok, msg = set_autostart(desired_autostart)
             if not ok:
                 messagebox.showwarning("开机自启提示", msg, parent=self._win)

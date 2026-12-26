@@ -7,7 +7,7 @@ import android.media.MediaRecorder
 import android.os.SystemClock
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
+import com.voicetype.android.data.replaceContents
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -29,10 +29,10 @@ data class RecordingResult(
  */
 class WavAudioRecorder(
     private val sampleRate: Int = 16000,
-    private val maxDurationMs: Long = 120_000L,
+    private val maxDurationMs: Long = 180_000L,
 ) {
     private val isRecordingFlag = AtomicBoolean(false)
-    private var audioRecord: AudioRecord? = null
+    @Volatile private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
     private val pcmLock = Any()
     private var pcmBuffer = ByteArrayOutputStream()
@@ -54,7 +54,12 @@ class WavAudioRecorder(
 
         val channelConfig = AudioFormat.CHANNEL_IN_MONO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
-        val minBufSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
+        val minBufSize = try {
+            AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
+        } catch (e: Exception) {
+            isRecordingFlag.set(false)
+            throw e
+        }
         if (minBufSize <= 0) {
             isRecordingFlag.set(false)
             throw IllegalStateException("设备不支持 16kHz 单声道录音 (minBufSize=$minBufSize)")
@@ -99,7 +104,13 @@ class WavAudioRecorder(
 
         audioRecord = recorder
         startElapsedMs = SystemClock.elapsedRealtime()
-        recorder.startRecording()
+        try {
+            recorder.startRecording()
+            check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "麦克风未进入录音状态" }
+        } catch (e: Exception) {
+            cancel()
+            throw e
+        }
 
         captureThread = Thread({
             val chunk = ShortArray(sampleRate / 25) // 40ms 块 -> ~25fps 流畅波形
@@ -107,8 +118,10 @@ class WavAudioRecorder(
             var lastTickMs = 0L
             var unexpectedBreak = false
             try {
-                while (isRecordingFlag.get()) {
+                while (isRecordingFlag.get() && audioRecord === recorder) {
                     val readCount = recorder.read(chunk, 0, chunk.size)
+                    // 部分厂商的阻塞 read 会在下一次录音开始后才返回。
+                    if (audioRecord !== recorder || !isRecordingFlag.get()) break
                     if (readCount < 0) {
                         unexpectedBreak = isRecordingFlag.get()
                         break
@@ -123,7 +136,7 @@ class WavAudioRecorder(
                             sumSq += norm * norm
                         }
                         synchronized(pcmLock) {
-                            pcmBuffer.write(byteBuf, 0, readCount * 2)
+                            if (audioRecord === recorder) pcmBuffer.write(byteBuf, 0, readCount * 2)
                         }
                         val rms = sqrt(sumSq / readCount)
                         val level = computePerceptualLevel(rms)
@@ -143,7 +156,14 @@ class WavAudioRecorder(
             } catch (_: Throwable) {
                 unexpectedBreak = isRecordingFlag.get()
             } finally {
-                if (unexpectedBreak && isRecordingFlag.compareAndSet(true, false)) {
+                val interrupted = synchronized(pcmLock) {
+                    if (unexpectedBreak && audioRecord === recorder && isRecordingFlag.compareAndSet(true, false)) {
+                        audioRecord = null
+                        pcmBuffer = ByteArrayOutputStream()
+                        true
+                    } else false
+                }
+                if (interrupted) {
                     try {
                         recorder.stop()
                     } catch (_: Throwable) {
@@ -151,9 +171,6 @@ class WavAudioRecorder(
                     try {
                         recorder.release()
                     } catch (_: Throwable) {
-                    }
-                    if (audioRecord === recorder) {
-                        audioRecord = null
                     }
                     onCaptureInterrupted?.invoke()
                 }
@@ -208,8 +225,7 @@ class WavAudioRecorder(
     }
 
     private fun releaseRecorder() {
-        val rec = audioRecord
-        audioRecord = null
+        val rec = synchronized(pcmLock) { audioRecord.also { audioRecord = null } }
         try {
             rec?.stop()
         } catch (_: Exception) {
@@ -255,19 +271,9 @@ class WavAudioRecorder(
         }
 
         fun writeWavAtomic(target: File, pcmBytes: ByteArray, sampleRate: Int = 16000) {
-            target.parentFile?.mkdirs()
-            val tmp = File(target.parentFile, "${target.name}.tmp")
-            FileOutputStream(tmp).use { out ->
+            target.replaceContents { out ->
                 out.write(buildWavHeader(pcmBytes.size, sampleRate = sampleRate))
                 out.write(pcmBytes)
-                out.flush()
-            }
-            if (target.exists()) {
-                target.delete()
-            }
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
             }
         }
     }

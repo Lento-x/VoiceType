@@ -74,6 +74,8 @@ class AudioRecorder:
 
         self._lock = threading.Lock()
         self._stream: sd.InputStream | None = None
+        self._session = 0
+        self._active_format = (self.sample_rate, self.channels)
         self._frames: list[np.ndarray] = []
         self._is_recording: bool = False
         self._start_time: float = 0.0
@@ -107,13 +109,14 @@ class AudioRecorder:
         frames: int,
         time_info: object,
         status: sd.CallbackFlags,
+        session: int | None = None,
     ) -> None:
         if status:
             logger.debug("音频采集状态提示: %s", status)
 
         chunk = indata.copy()
         with self._lock:
-            if not self._is_recording:
+            if not self._is_recording or (session is not None and session != self._session):
                 return
             self._frames.append(chunk)
 
@@ -143,55 +146,72 @@ class AudioRecorder:
         normalized = (db + 52.0) / 44.0
         return max(0.0, min(1.0, normalized))
 
-    def start(self) -> bool:
-        """开始采集麦克风音频。若已在录音则返回 False。"""
+    @staticmethod
+    def _close_stream(stream) -> None:
+        if stream is None:
+            return
+        for method in (stream.stop, stream.close):
+            try:
+                method()
+            except Exception as exc:
+                logger.warning("关闭音频输入流时出现异常: %s", exc)
+
+    def start(self, *, on_max_duration: Callable[[], None] | None = None) -> bool:
+        """固定本次采样规格。启动和关闭设备时不能持有回调线程需要的锁。"""
         with self._lock:
             if self._is_recording:
                 return False
-
+            self._session += 1
+            session = self._session
             self._frames = []
             self._last_level_ts = 0.0
-            resolved_device = resolve_input_device(self.device_spec)
-
-            try:
-                stream = sd.InputStream(
-                    samplerate=self.sample_rate,
-                    channels=self.channels,
-                    dtype="int16",
-                    device=resolved_device,
-                    blocksize=int(self.sample_rate * 0.03),  # 30ms 块，低延迟
-                    callback=self._audio_callback,
-                )
-                stream.start()
-            except Exception as exc:
-                logger.error("启动麦克风录音失败: %s", exc)
-                raise RuntimeError(f"无法打开麦克风设备: {exc}") from exc
-
-            self._stream = stream
+            rate, channels = self._active_format = self.sample_rate, self.channels
+            duration, device = self.max_duration_seconds, self.device_spec
             self._is_recording = True
             self._start_time = time.monotonic()
 
-            if self.max_duration_seconds > 0 and self._on_max_duration is not None:
-                timer = threading.Timer(self.max_duration_seconds, self._handle_max_duration)
-                timer.daemon = True
-                timer.start()
-                self._max_timer = timer
-
-            logger.info(
-                "开始录音 (rate=%dHz, ch=%d, device=%s)",
-                self.sample_rate,
-                self.channels,
-                resolved_device if resolved_device is not None else "default",
+        stream = None
+        try:
+            resolved_device = resolve_input_device(device)
+            stream = sd.InputStream(
+                samplerate=rate,
+                channels=channels,
+                dtype="int16",
+                device=resolved_device,
+                blocksize=int(rate * 0.03),
+                callback=lambda *args: self._audio_callback(*args, session=session),
             )
-            return True
+            stream.start()
+            with self._lock:
+                if self._session == session and self._is_recording:
+                    self._stream = stream
+                    callback = on_max_duration or self._on_max_duration
+                    if duration > 0 and callback is not None:
+                        timer = threading.Timer(duration, self._handle_max_duration, args=(session, callback))
+                        timer.daemon = True
+                        self._max_timer = timer
+                        timer.start()
+                    logger.info("开始录音 (rate=%dHz, ch=%d, device=%s)", rate, channels, resolved_device)
+                    return True
+            self._close_stream(stream)
+            return False
+        except Exception as exc:
+            with self._lock:
+                if self._session == session:
+                    self._is_recording = False
+                    self._stream = self._max_timer = None
+                    self._frames.clear()
+            self._close_stream(stream)
+            raise RuntimeError(f"无法打开麦克风设备: {exc}") from exc
 
-    def _handle_max_duration(self) -> None:
-        logger.info("达到最大录音时长 %.1fs，自动触发停止", self.max_duration_seconds)
-        if self._on_max_duration is not None:
-            try:
-                self._on_max_duration()
-            except Exception as exc:
-                logger.error("最大录音时长回调异常: %s", exc)
+    def _handle_max_duration(self, session: int, callback: Callable[[], None]) -> None:
+        with self._lock:
+            if not self._is_recording or self._session != session:
+                return
+        try:
+            callback()
+        except Exception:
+            logger.exception("最大录音时长回调异常")
 
     def stop(self, output_path: Path, min_duration_seconds: float = 0.4) -> RecordingResult:
         """停止录音；若满足最小时长则原子写入 WAV 文件，否则直接丢弃。"""
@@ -207,19 +227,11 @@ class AudioRecorder:
             stream = self._stream
             self._stream = None
 
+            frames, self._frames = self._frames, []
+            rate, channels = self._active_format
         if timer is not None:
             timer.cancel()
-
-        if stream is not None:
-            try:
-                stream.stop()
-                stream.close()
-            except Exception as exc:
-                logger.warning("关闭音频输入流时出现异常: %s", exc)
-
-        with self._lock:
-            frames = list(self._frames)
-            self._frames.clear()
+        self._close_stream(stream)
 
         if hold_duration < min_duration_seconds:
             logger.info(
@@ -235,12 +247,12 @@ class AudioRecorder:
 
         try:
             pcm = np.concatenate(frames, axis=0)
-            audio_duration = len(pcm) / float(self.sample_rate)
+            audio_duration = len(pcm) / float(rate)
             if audio_duration < min_duration_seconds * 0.5:
                 logger.info("实际采集音频过短 (%.2fs)，丢弃", audio_duration)
                 return RecordingResult(saved=False, duration=audio_duration, reason="too_short")
 
-            self._write_wav_atomic(output_path, pcm)
+            self._write_wav_atomic(output_path, pcm, rate, channels)
             logger.info(
                 "录音已缓存至 %s (按住 %.2fs / 音频 %.2fs / %.1f KB)",
                 output_path,
@@ -275,21 +287,20 @@ class AudioRecorder:
 
         if timer is not None:
             timer.cancel()
-        if stream is not None:
-            try:
-                stream.stop()
-                stream.close()
-            except Exception:
-                pass
+        self._close_stream(stream)
 
-    def _write_wav_atomic(self, output_path: Path, pcm: np.ndarray) -> None:
+    @staticmethod
+    def _write_wav_atomic(output_path: Path, pcm: np.ndarray, rate: int, channels: int) -> None:
         """以原子替换方式写入 16-bit PCM WAV，避免中断导致旧缓存损坏。"""
         output_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
         pcm_int16 = np.ascontiguousarray(pcm, dtype=np.int16)
-        with wave.open(str(tmp_path), "wb") as wf:
-            wf.setnchannels(self.channels)
-            wf.setsampwidth(2)  # 16-bit PCM
-            wf.setframerate(self.sample_rate)
-            wf.writeframes(pcm_int16.tobytes())
-        os.replace(tmp_path, output_path)
+        try:
+            with wave.open(str(tmp_path), "wb") as wf:
+                wf.setnchannels(channels)
+                wf.setsampwidth(2)
+                wf.setframerate(rate)
+                wf.writeframes(pcm_int16.tobytes())
+            os.replace(tmp_path, output_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)

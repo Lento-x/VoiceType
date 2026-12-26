@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from provider_catalog import is_custom
+
 from .bailian import BailianTranscriber
 from .base import (
     Transcriber,
@@ -14,6 +16,7 @@ from .base import (
     guess_audio_mime_type,
 )
 from .deepseek import DeepSeekTranscriber
+from .compatible import CompatibleTranscriber
 from .gemini import GeminiTranscriber
 
 if TYPE_CHECKING:
@@ -26,6 +29,7 @@ __all__ = [
     "BailianTranscriber",
     "GeminiTranscriber",
     "DeepSeekTranscriber",
+    "CompatibleTranscriber",
     "build_effective_prompt",
     "clean_transcript_text",
     "guess_audio_mime_type",
@@ -56,6 +60,7 @@ def create_transcriber(
     if name == "gemini":
         return GeminiTranscriber(
             api_key=api_key,
+            base_url=str(cfg.get("base_url", "")),
             model=str(cfg.get("model", "gemini-helium")),
             timeout=float(cfg.get("timeout", 60)),
         )
@@ -70,4 +75,9 @@ def create_transcriber(
             timeout=float(cfg.get("timeout", 60)),
         )
 
-    raise TranscriptionError(f"不支持的模型后端 provider={name!r}，可选: bailian / gemini / deepseek")
+    if is_custom(name) and cfg.get("type") == "openai":
+        return CompatibleTranscriber(
+            api_key=api_key, base_url=cfg.get("base_url", ""), model=cfg.get("model", ""),
+            polish_model=cfg.get("polish_model", ""), audio_mode=cfg.get("audio_mode", "transcriptions"),
+        )
+    raise TranscriptionError("找不到该供应商，请在设置中重新选择。")

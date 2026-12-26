@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 
 import requests
-from openai import OpenAI
+from openai import DefaultHttpxClient, OpenAI
 
 from .base import (
     Transcriber,
@@ -14,6 +14,7 @@ from .base import (
     build_effective_prompt,
     clean_transcript_text,
     guess_audio_mime_type,
+    provider_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,7 @@ class DeepSeekTranscriber(Transcriber):
     def _get_http_session(self) -> requests.Session:
         if self._session is None:
             self._session = requests.Session()
+            self._session.auth = lambda request: request
         return self._session
 
     def _ensure_api_key(self) -> None:
@@ -60,18 +62,22 @@ class DeepSeekTranscriber(Transcriber):
             self._chat_client = OpenAI(
                 api_key=self.api_key,
                 base_url=chat_base,
+                http_client=DefaultHttpxClient(follow_redirects=False, timeout=self.timeout),
                 timeout=self.timeout,
             )
         return self._chat_client
 
     def _call_asr(self, request: TranscriptionRequest) -> str:
         self._ensure_api_key()
-        url = f"{self.base_url}{self.asr_endpoint}"
+        endpoint = self.asr_endpoint
+        if self.base_url.endswith("/v1") and endpoint.startswith("/v1/"):
+            endpoint = endpoint[3:]
+        url = self.base_url + endpoint
         mime_type = guess_audio_mime_type(request.audio_path)
         headers = {"Authorization": f"Bearer {self.api_key}"}
 
         try:
-            logger.info("调用 DeepSeek ASR (%s)...", url)
+            logger.info("调用 DeepSeek ASR")
             with request.audio_path.open("rb") as audio_file:
                 files = {
                     "file": (request.audio_path.name, audio_file, mime_type),
@@ -80,22 +86,21 @@ class DeepSeekTranscriber(Transcriber):
                     url,
                     headers=headers,
                     files=files,
+                    allow_redirects=False,
                     timeout=self.timeout,
                 )
+            if response.status_code in {301, 302, 303, 307, 308}:
+                raise requests.HTTPError(response=response)
             response.raise_for_status()
             payload = response.json()
-        except requests.HTTPError as exc:
-            detail = ""
-            if exc.response is not None:
-                detail = f" (HTTP {exc.response.status_code}: {exc.response.text[:240]})"
-            raise TranscriptionError(f"DeepSeek ASR 接口报错{detail}") from exc
         except Exception as exc:
-            raise TranscriptionError(f"DeepSeek ASR 网络请求失败: {exc}") from exc
+            raise provider_error("DeepSeek ASR", exc) from None
 
-        return clean_transcript_text(payload.get("text", ""))
+        if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+            raise TranscriptionError("DeepSeek 响应中缺少转写文本，请检查接口地址。")
+        return clean_transcript_text(payload["text"])
 
     def _polish_with_chat(self, raw_text: str, request: TranscriptionRequest) -> str:
-        client = self._get_chat_client()
         effective_prompt = build_effective_prompt(
             mode="smart",
             system_prompt=request.system_prompt,
@@ -104,6 +109,7 @@ class DeepSeekTranscriber(Transcriber):
             context_text=request.context_text,
         )
         try:
+            client = self._get_chat_client()
             logger.info(
                 "调用 %s 执行去口癖与上下文同音纠偏 (len=%d, has_context=%s)...",
                 self.chat_model,
@@ -126,14 +132,12 @@ class DeepSeekTranscriber(Transcriber):
                 temperature=0.1,
                 stream=False,
             )
+            choices = getattr(completion, "choices", None) or []
+            polished = clean_transcript_text(choices[0].message.content) if choices else ""
+            return polished or raw_text
         except Exception as exc:
-            raise TranscriptionError(f"DeepSeek 润色请求失败: {exc}") from exc
-
-        choices = getattr(completion, "choices", None) or []
-        if not choices:
+            logger.warning("DeepSeek 润色失败，保留逐字稿 (%s)", type(exc).__name__)
             return raw_text
-        polished = clean_transcript_text(choices[0].message.content)
-        return polished or raw_text
 
     def transcribe(self, request: TranscriptionRequest) -> str:
         if not request.audio_path.exists():

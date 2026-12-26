@@ -1,0 +1,26 @@
+# UTF-8
+VSVersionInfo(
+    ffi=FixedFileInfo(
+        filevers=(2, 0, 0, 0),
+        prodvers=(2, 0, 0, 0),
+        mask=0x3F,
+        flags=0,
+        OS=0x40004,
+        fileType=1,
+        subtype=0,
+        date=(0, 0)
+    ),
+    kids=[
+        StringFileInfo([
+            StringTable("080404B0", [
+                StringStruct("FileDescription", "VoiceType 语音输入"),
+                StringStruct("FileVersion", "2.0.0"),
+                StringStruct("InternalName", "VoiceType"),
+                StringStruct("OriginalFilename", "VoiceType.exe"),
+                StringStruct("ProductName", "VoiceType"),
+                StringStruct("ProductVersion", "2.0.0")
+            ])
+        ]),
+        VarFileInfo([VarStruct("Translation", [2052, 1200])])
+    ]
+)

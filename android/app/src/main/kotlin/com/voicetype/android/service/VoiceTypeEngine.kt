@@ -19,6 +19,7 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.voicetype.android.MainActivity
 import com.voicetype.android.audio.WavAudioRecorder
+import com.voicetype.android.data.ProviderType
 import com.voicetype.android.data.SettingsRepository
 import com.voicetype.android.data.TranscriptionHistory
 import com.voicetype.android.data.VoiceTypeConfig
@@ -26,7 +27,11 @@ import com.voicetype.android.transcriber.TranscriberFactory
 import com.voicetype.android.transcriber.TranscriptionException
 import com.voicetype.android.transcriber.TranscriptionRequest
 import com.voicetype.android.util.AppDiagnostics
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,6 +40,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 归属于 VoiceType 软件自身的核心引擎（由应用进程与常驻前台服务持有，不绑定无障碍生命周期）：
@@ -58,20 +64,35 @@ object VoiceTypeEngine {
     private var overlay: FloatingOverlayManager? = null
 
     private var activePackageName: String = ""
+    @Volatile private var captureSerial = 0L
     private var lastAnchorBounds: Rect? = null
     private var lastImeBounds: Rect? = null
-    private var lastContextSnapshot: ScreenContextSnapshot? = null
-    private var lastContextText: String = ""
+    private var recordingSnapshot: ScreenContextSnapshot? = null
+    private var contextJob: Job? = null
+    private var cachedSnapshot: ScreenContextSnapshot? = null
+    private var recordingRevision = -1L
+    private var cachedRevision = -1L
     private var temporarilyDismissedKey: String? = null
+    @Volatile
+    internal var editingApiKey = false
+        private set
 
     private var hideDebounceRunnable: Runnable? = null
     private var watchdogRunning = false
 
     @Volatile
-    private var isTranscribing: Boolean = false
+    private var deliveryJob: Job? = null
+    private val isTranscribing get() = deliveryJob != null
 
     private val _lastStatusNote = MutableStateFlow("")
     val lastStatusNote: StateFlow<String> = _lastStatusNote.asStateFlow()
+    private val _capsuleState = MutableStateFlow(CapsuleState.HIDDEN)
+    internal val capsuleState = _capsuleState.asStateFlow()
+    internal data class Clip(val modifiedAt: Long, val size: Long)
+    private val _lastClip = MutableStateFlow<Clip?>(null)
+    internal val lastClip = _lastClip.asStateFlow()
+    private val _replaying = MutableStateFlow(false)
+    internal val replaying = _replaying.asStateFlow()
 
     private val idleWatchdog = object : Runnable {
         override fun run() {
@@ -81,8 +102,12 @@ object VoiceTypeEngine {
                 watchdogRunning = false
                 return
             }
-            if (!repo.current.keepFloatingAlwaysVisible) {
-                val stillActive = VoiceTypeAccessibilityService.pollIsInputStillActive()
+            if (repo.current.keepFloatingAlwaysVisible) {
+                watchdogRunning = false
+                return
+            } else {
+                VoiceTypeAccessibilityService.refreshInput()
+                val stillActive = VoiceTypeAccessibilityService.isInputStillActive()
                 if (!stillActive) {
                     hideOverlayImmediate("巡检：已离开输入框")
                     watchdogRunning = false
@@ -101,6 +126,7 @@ object VoiceTypeEngine {
             appCtx = ctx
             AppDiagnostics.init(ctx)
             TranscriptionHistory.init(ctx)
+            _lastClip.value = clipInfo(lastRecordingFile(ctx))
             com.voicetype.android.util.AccessibilityAutoHealer.registerRealtimeGuard(ctx)
             val repo = SettingsRepository.getInstance(ctx)
             settingsRepo = repo
@@ -111,23 +137,35 @@ object VoiceTypeEngine {
                 onStartRecord = { startVoiceCapture() },
                 onStopRecord = { stopAndTranscribe() },
                 onCancelRecord = { cancelVoiceCapture() },
+                onControlsLost = { onRecordingControlsLost() },
                 onRetryLast = { retryLastRecording() },
                 onLongPressDismiss = { dismissFloatingBallTemporarily() },
                 onEdgeHandleTapped = { summonManually() },
+                onStateChanged = { _capsuleState.value = it },
             )
             overlay = ov
 
             scope.launch {
+                var previous = repo.current
                 repo.config.collect { cfg ->
                     try {
+                        if (!cfg.contextEnabled || !cfg.sameDestination(previous) ||
+                            cfg.privacyBlacklist != previous.privacyBlacklist ||
+                            cfg.contextMaxChars != previous.contextMaxChars) {
+                            contextJob?.cancel()
+                            sessionMemory.clear()
+                            recordingSnapshot = recordingSnapshot?.withoutContext()
+                            cachedSnapshot = cachedSnapshot?.withoutContext()
+                        }
+                        previous = cfg
                         if (!cfg.masterEnabled) {
-                            recorder.cancel()
+                            cancelWork()
                             ov.setEdgeHandleVisible(false)
                             hideOverlayImmediate("总开关已关闭")
                             return@collect
                         }
                         ov.setEdgeHandleVisible(cfg.showEdgeHandle)
-                        if (cfg.keepFloatingAlwaysVisible) {
+                        if (cfg.keepFloatingAlwaysVisible && !editingApiKey) {
                             cancelPendingHide()
                             if (ov.currentState == CapsuleState.HIDDEN) {
                                 ov.showIdleNear(lastAnchorBounds, lastImeBounds)
@@ -135,9 +173,11 @@ object VoiceTypeEngine {
                         } else {
                             // 关闭“常驻”或未点进输入框时，若当前无活跃输入框则立即隐藏
                             if (ov.currentState == CapsuleState.IDLE &&
-                                (!cfg.autoShowOnEditText || !VoiceTypeAccessibilityService.pollIsInputStillActive())
+                                (!cfg.autoShowOnEditText || !VoiceTypeAccessibilityService.isInputStillActive())
                             ) {
                                 hideOverlayImmediate("配置切换收起")
+                            } else if (ov.currentState == CapsuleState.IDLE) {
+                                ensureIdleWatchdogStarted()
                             }
                         }
                     } catch (t: Throwable) {
@@ -159,16 +199,34 @@ object VoiceTypeEngine {
                 context,
                 forceNow = true,
             )
-            AppDiagnostics.log("已打开全局总开关：常驻保活与自动自愈已启动")
+            AppDiagnostics.log("已打开总开关，已请求启动常驻服务")
         } else {
-            try {
-                recorder.cancel()
-            } catch (_: Throwable) {
-            }
+            cancelWork()
             overlay?.setEdgeHandleVisible(false)
             hideOverlayImmediate("用户手动关闭总开关")
             VoiceRecordingService.stopAll(context)
             com.voicetype.android.util.AccessibilityAutoHealer.disableAccessibilityCleanly(context)
+        }
+    }
+
+    private fun ScreenContextSnapshot.withoutContext() =
+        ScreenContextSnapshot(packageName = packageName, blockedByPrivacy = true, inputIdentity = inputIdentity)
+
+    private fun cancelWork() {
+        captureSerial++
+        contextJob?.cancel()
+        recordingSnapshot = null
+        cachedSnapshot = cachedSnapshot?.withoutContext()
+        sessionMemory.clear()
+        temporarilyDismissedKey = null
+        if (deliveryJob != null) {
+            deliveryJob?.cancel()
+            TranscriberFactory.cancelOngoingRequests()
+        }
+        try {
+            recorder.cancel()
+        } catch (e: Exception) {
+            AppDiagnostics.logError("cancel", e)
         }
     }
 
@@ -183,7 +241,7 @@ object VoiceTypeEngine {
     ) {
         val ov = overlay ?: return
         val cfg = settingsRepo?.current ?: return
-        if (!cfg.masterEnabled) return
+        if (!cfg.masterEnabled || editingApiKey) return
 
         val st = ov.currentState
         // 同时检查 recorder.isRecording 与 isTranscribing，彻底封死异步状态竞态
@@ -192,6 +250,9 @@ object VoiceTypeEngine {
             if (imeBounds != null && !imeBounds.isEmpty) lastImeBounds = Rect(imeBounds)
             return
         }
+
+        // 窗口更新本身也会触发无障碍回调，不能把重试按钮瞬间刷回待命球。
+        if ((st == CapsuleState.ERROR || st == CapsuleState.SUCCESS) && !explicitTap && !isPassword) return
 
         if (isPassword) {
             if (!cfg.keepFloatingAlwaysVisible) {
@@ -245,10 +306,63 @@ object VoiceTypeEngine {
         overlay?.onScreenMetricsChanged()
     }
 
+    fun onAccessibilityHostAvailable() {
+        val cfg = settingsRepo?.current ?: return
+        if (!cfg.masterEnabled) return
+        val ov = overlay ?: return
+        if (cfg.showEdgeHandle) ov.setEdgeHandleVisible(true)
+        if (cfg.keepFloatingAlwaysVisible && !editingApiKey && ov.currentState == CapsuleState.HIDDEN &&
+            temporarilyDismissedKey == null && !isTranscribing && !recorder.isRecording) {
+            ov.showIdleNear(lastAnchorBounds, lastImeBounds)
+        }
+    }
+
+    fun onAccessibilityHostDestroyed(service: Context) {
+        if (overlay?.releaseServiceWindow(service) == true) onRecordingControlsLost()
+    }
+
+    private fun onRecordingControlsLost() {
+        if (recorder.isRecording) {
+            // 无独立悬浮窗且系统收回唯一的停止按钮，不能在没有操作入口时继续拾音。
+            cancelVoiceCapture()
+            _lastStatusNote.value = "悬浮窗连接中断，已取消录音"
+            AppDiagnostics.log(_lastStatusNote.value)
+        }
+    }
+
+    private val providerEditors = mutableSetOf<Any>()
+
+    /** 配置窗口和模型弹窗的焦点变化顺序不固定。最后一个窗口失焦后马上恢复待命。 */
+    internal fun setEditingApiKey(token: Any, active: Boolean) {
+        if (active) providerEditors.add(token) else providerEditors.remove(token)
+        val focused = providerEditors.isNotEmpty()
+        if (editingApiKey == focused) return
+        editingApiKey = focused
+        if (focused) {
+            val state = overlay?.currentState
+            if (!recorder.isRecording && !isTranscribing &&
+                state != CapsuleState.RECORDING && state != CapsuleState.TRANSCRIBING) {
+                hideOverlayImmediate("正在编辑接口密钥")
+            }
+        } else if (settingsRepo?.current?.keepFloatingAlwaysVisible == true) {
+            onAccessibilityHostAvailable()
+        }
+        VoiceTypeAccessibilityService.refreshInput()
+    }
+
+    fun onSampleTouched() {
+        val cfg = settingsRepo?.current ?: return
+        if (!cfg.masterEnabled || !cfg.autoShowOnEditText || temporarilyDismissedKey == null) return
+        temporarilyDismissedKey = null
+        VoiceTypeAccessibilityService.refreshInput()
+    }
+
     fun summonManually(): Boolean {
         val ctx = appCtx ?: return false
         val ov = overlay ?: return false
+        if (editingApiKey || settingsRepo?.current?.masterEnabled != true || !ov.hasHostWindow()) return false
         mainHandler.post {
+            if (editingApiKey || settingsRepo?.current?.masterEnabled != true || isTranscribing || recorder.isRecording) return@post
             temporarilyDismissedKey = null
             cancelPendingHide()
             val snap = VoiceTypeAccessibilityService.inspectCurrentFocusBounds()
@@ -290,7 +404,7 @@ object VoiceTypeEngine {
             val cfg = settingsRepo?.current ?: return@Runnable
             if (cfg.keepFloatingAlwaysVisible) return@Runnable
             val ov = overlay ?: return@Runnable
-            if (ov.currentState == CapsuleState.IDLE && !VoiceTypeAccessibilityService.pollIsInputStillActive()) {
+            if (ov.currentState == CapsuleState.IDLE && !VoiceTypeAccessibilityService.isInputStillActive()) {
                 hideOverlayImmediate("焦点离开输入框")
             }
         }
@@ -299,7 +413,7 @@ object VoiceTypeEngine {
     }
 
     private fun ensureIdleWatchdogStarted() {
-        if (watchdogRunning) return
+        if (watchdogRunning || settingsRepo?.current?.keepFloatingAlwaysVisible == true) return
         watchdogRunning = true
         mainHandler.removeCallbacks(idleWatchdog)
         mainHandler.postDelayed(idleWatchdog, 650L)
@@ -309,12 +423,29 @@ object VoiceTypeEngine {
 
     private fun lastRecordingFile(ctx: Context): File = File(ctx.cacheDir, "last_recording.wav")
 
+    private fun clipInfo(file: File): Clip? = if (file.isFile && file.length() > 44L)
+        Clip(file.lastModified(), file.length()) else null
+
+    /** Recheck the confirmed clip and destination before submitting. Never target a different input. */
+    internal fun retryToHistory(clip: Clip, confirmed: VoiceTypeConfig): Boolean {
+        val ctx = appCtx ?: return false
+        val cfg = settingsRepo?.current ?: return false
+        if (!cfg.masterEnabled || !cfg.hasApiKey() || editingApiKey || isTranscribing || recorder.isRecording ||
+            !cfg.sameDestination(confirmed)) return false
+        val file = lastRecordingFile(ctx)
+        _lastClip.value = clipInfo(file)
+        if (_lastClip.value != clip) return false
+        transcribeAndDeliver(ctx, file, null, historyOnly = true)
+        return true
+    }
+
     private fun startVoiceCapture() {
+        if (editingApiKey) return
         val ctx = appCtx ?: return
         val ov = overlay ?: return
         val cfg = settingsRepo?.current ?: return
         try {
-            if (isTranscribing) return
+            if (!cfg.masterEnabled || isTranscribing) return
             // 自愈兜底：若底层录音标志意外处于活跃态但界面不在录音态，先安全取消残留会话再重新启动，绝不死锁
             if (recorder.isRecording) {
                 if (ov.currentState == CapsuleState.RECORDING) return
@@ -333,38 +464,64 @@ object VoiceTypeEngine {
 
             if (!cfg.hasApiKey()) {
                 ov.showError("请先填 API Key", canRetry = false) { shouldStayIdleAfterAction(cfg) }
-                Toast.makeText(ctx, "尚未填写 ${cfg.provider.displayName} 的 API Key，请先配置", Toast.LENGTH_LONG).show()
+                val message = if (cfg.provider == ProviderType.CUSTOM && cfg.activeCustom == null)
+                    "请在模型页重新选择供应商" else "请先填写 ${cfg.providerName} 的 API 密钥"
+                Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
                 openMainApp(ctx)
                 return
             }
 
             vibrateClick(cfg.hapticFeedback)
 
-            val captured = VoiceTypeAccessibilityService.captureContextForRecording(cfg, activePackageName)
-            val snapshot = captured.first
-            val ctxText = captured.second
-            lastContextSnapshot = snapshot
-            lastContextText = ctxText
+            val expected = VoiceTypeAccessibilityService.currentInputTarget()
+            recordingRevision = settingsRepo?.destinationRevision ?: -1L
+            recordingSnapshot = expected
+            contextJob?.cancel()
+            val serial = ++captureSerial
 
-            VoiceRecordingService.updateNotificationIfRunning(ctx, "正在聆听，点击悬浮条“■ 结束”完成输入")
+            VoiceRecordingService.updateNotificationIfRunning(ctx, "正在聆听，点击悬浮条“结束”完成输入")
 
-            val hasContext = ctxText.isNotBlank()
+            val hasContext = AtomicBoolean(false)
             // 先同步切换到 RECORDING 状态（杜绝并发事件覆盖回 IDLE），再启动底层麦克风采集
-            ov.showRecording(hasContext = hasContext)
-            AppDiagnostics.log("开始录音 (pkg=${snapshot.packageName.ifBlank { activePackageName }}, ctx=${ctxText.length}字)")
+            ov.showRecording()
+            if (!ov.recordingControlsAvailable) {
+                VoiceRecordingService.updateNotificationIfRunning(ctx)
+                ov.hide()
+                _lastStatusNote.value = "请重新授权悬浮窗或连接无障碍服务"
+                Toast.makeText(ctx, _lastStatusNote.value, Toast.LENGTH_SHORT).show()
+                return
+            }
+            AppDiagnostics.log("开始录音")
 
-            recorder.start(
-                onLevel = { level -> ov.updateAudioLevel(level) },
-                onDurationTick = { elapsed -> ov.updateRecordingProgress(elapsed, hasContext) },
-                onMaxDurationReached = { mainHandler.post { stopAndTranscribe() } },
+            val started = recorder.start(
+                onLevel = { level -> if (serial == captureSerial) ov.updateAudioLevel(level) },
+                onDurationTick = { elapsed ->
+                    if (serial == captureSerial) ov.updateRecordingProgress(elapsed, hasContext.get())
+                },
+                onMaxDurationReached = { mainHandler.post { if (serial == captureSerial) stopAndTranscribe() } },
                 onCaptureInterrupted = {
                     mainHandler.post {
+                        if (serial != captureSerial || settingsRepo?.current?.masterEnabled != true) return@post
                         VoiceRecordingService.updateNotificationIfRunning(ctx)
                         ov.showError("麦克风被中断", canRetry = false) { shouldStayIdleAfterAction(cfg) }
                     }
                 },
             )
+            check(started) { "正在使用麦克风" }
+            // 读取远端内容绝不能延迟开麦。过期、跨窗口或已关闭的读取直接丢弃。
+            if (cfg.contextEnabled && expected.packageName.isNotBlank() && expected.packageName != ctx.packageName) {
+                contextJob = scope.launch {
+                    val snap = VoiceTypeAccessibilityService.captureContextForRecording(cfg, expected)
+                    if (captureSerial != serial || !recorder.isRecording ||
+                        settingsRepo?.current?.contextEnabled != true) return@launch
+                    recordingSnapshot = snap
+                    hasContext.set(snap.formatForPrompt(cfg.contextMaxChars).isNotBlank())
+                }
+            }
         } catch (t: Throwable) {
+            captureSerial++
+            contextJob?.cancel()
+            recordingSnapshot = null
             recorder.cancel()
             VoiceRecordingService.updateNotificationIfRunning(ctx)
             AppDiagnostics.logError("startVoiceCapture", t)
@@ -385,10 +542,13 @@ object VoiceTypeEngine {
             }
             vibrateClick(cfg.hapticFeedback)
 
+            captureSerial++
+            contextJob?.cancel()
             val outFile = lastRecordingFile(ctx)
             val res = recorder.stop(outputFile = outFile, minDurationSec = 0.4)
             VoiceRecordingService.updateNotificationIfRunning(ctx)
             if (!res.saved || res.file == null) {
+                recordingSnapshot = null
                 if (res.reason == "too_short") {
                     if (shouldStayIdleAfterAction(cfg)) {
                         ov.showIdleNear(lastAnchorBounds, lastImeBounds, forceFromActive = true)
@@ -402,7 +562,16 @@ object VoiceTypeEngine {
                 return
             }
 
-            transcribeAndDeliver(ctx, res.file, lastContextText, lastContextSnapshot)
+            // 仅成功替换 WAV 后更新关联的上下文。取消、误触、写盘失败均保留旧录音所属目标。
+            cachedSnapshot = recordingSnapshot
+            recordingSnapshot = null
+            _lastClip.value = clipInfo(res.file)
+            cachedRevision = recordingRevision
+            if (cachedRevision != settingsRepo?.destinationRevision) {
+                requestRetryConfirmation(ctx, cfg, ov)
+                return
+            }
+            transcribeAndDeliver(ctx, res.file, cachedSnapshot)
         } catch (t: Throwable) {
             AppDiagnostics.logError("stopAndTranscribe", t)
             ov.showError("停止录音异常", canRetry = false) { shouldStayIdleAfterAction(cfg) }
@@ -410,6 +579,9 @@ object VoiceTypeEngine {
     }
 
     private fun cancelVoiceCapture() {
+        captureSerial++
+        contextJob?.cancel()
+        recordingSnapshot = null
         val ctx = appCtx ?: return
         val ov = overlay ?: return
         val cfg = settingsRepo?.current ?: return
@@ -428,37 +600,61 @@ object VoiceTypeEngine {
         }
     }
 
+    private fun requestRetryConfirmation(ctx: Context, cfg: VoiceTypeConfig, ov: FloatingOverlayManager) {
+        cachedSnapshot = null
+        _lastStatusNote.value = "供应商或接口已更改，请到首页的本地记录确认重试。"
+        Toast.makeText(ctx, _lastStatusNote.value, Toast.LENGTH_LONG).show()
+        ov.showError("请到首页重试", canRetry = false) { shouldStayIdleAfterAction(cfg) }
+    }
+
     private fun retryLastRecording() {
+        if (editingApiKey) return
         val ctx = appCtx ?: return
         val ov = overlay ?: return
         val cfg = settingsRepo?.current ?: return
+        if (!cfg.masterEnabled || isTranscribing || recorder.isRecording) return
         val file = lastRecordingFile(ctx)
-        if (!file.exists() || file.length() <= 44L) {
+        if (_lastClip.value == null || _lastClip.value != clipInfo(file)) {
+            _lastClip.value = clipInfo(file)
             ov.showError("无录音缓存", canRetry = false) { shouldStayIdleAfterAction(cfg) }
             return
         }
-        transcribeAndDeliver(ctx, file, lastContextText, lastContextSnapshot)
+        if (cachedRevision != settingsRepo?.destinationRevision) {
+            requestRetryConfirmation(ctx, cfg, ov)
+            return
+        }
+        transcribeAndDeliver(ctx, file, cachedSnapshot)
     }
 
     private fun shouldStayIdleAfterAction(cfg: VoiceTypeConfig): Boolean {
-        return cfg.keepFloatingAlwaysVisible || VoiceTypeAccessibilityService.pollIsInputStillActive()
+        val current = settingsRepo?.current ?: cfg
+        val stay = current.masterEnabled && !editingApiKey && (current.keepFloatingAlwaysVisible ||
+            (current.autoShowOnEditText && VoiceTypeAccessibilityService.isInputStillActive()))
+        if (stay && !current.keepFloatingAlwaysVisible) ensureIdleWatchdogStarted()
+        return stay
     }
 
     private fun transcribeAndDeliver(
         ctx: Context,
         audioFile: File,
-        contextText: String,
         snapshot: ScreenContextSnapshot?,
+        historyOnly: Boolean = false,
     ) {
         val ov = overlay ?: return
         val cfg = settingsRepo?.current ?: return
-        isTranscribing = true
-        ov.showTranscribing(hasContext = contextText.isNotBlank())
+        if (!cfg.masterEnabled || isTranscribing) return
+        val contextText = if (cfg.contextEnabled) snapshot?.formatForPrompt(cfg.contextMaxChars).orEmpty() else ""
+        if (historyOnly) {
+            _replaying.value = true
+            _lastStatusNote.value = "正在重新转写上段录音…"
+            hideOverlayImmediate("首页手动重试")
+        } else ov.showTranscribing(hasContext = contextText.isNotBlank())
 
-        scope.launch {
+        // 对转写任务保留所有权，用户关闭总开关时取消网络、挂起中的聚焦和剪贴板操作。
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val text = withContext(Dispatchers.IO) {
-                    val transcriber = TranscriberFactory.create(cfg)
+                    val transcriber = TranscriberFactory.create(cfg, owner = coroutineContext[Job])
                     transcriber.transcribe(
                         TranscriptionRequest(
                             audioFile = audioFile,
@@ -472,8 +668,11 @@ object VoiceTypeEngine {
                     )
                 }
 
+                ensureActive()
+                if (settingsRepo?.current?.masterEnabled != true) return@launch
                 if (text.isBlank()) {
-                    isTranscribing = false
+                    _lastStatusNote.value = "没有识别到文字"
+                    if (historyOnly) return@launch
                     if (shouldStayIdleAfterAction(cfg)) {
                         ov.showIdleNear(lastAnchorBounds, lastImeBounds, forceFromActive = true)
                         ensureIdleWatchdogStarted()
@@ -485,66 +684,89 @@ object VoiceTypeEngine {
 
                 // 先落盘保存到本地防丢失历史记录，再纯光标插入目标框（绝不丢稿）
                 TranscriptionHistory.record(ctx, text)
-
-                val insertMethod = VoiceTypeAccessibilityService.injectTextIfPossible(text)
-                if (cfg.contextEnabled && snapshot?.blockedByPrivacy != true) {
-                    val pkg = snapshot?.packageName?.ifBlank { activePackageName }.orEmpty()
-                    sessionMemory.record(pkg, text)
+                if (historyOnly) {
+                    _lastStatusNote.value = "已存入转写备份（${text.length} 字）"
+                    Toast.makeText(ctx, _lastStatusNote.value, Toast.LENGTH_SHORT).show()
+                    return@launch
                 }
 
-                isTranscribing = false
-                if (insertMethod != null) {
-                    val msg = "已直接填入输入框（$insertMethod，${text.length} 字）"
-                    _lastStatusNote.value = msg
-                    AppDiagnostics.log(msg)
-                    ov.showSuccess("已输入") {
-                        val stay = shouldStayIdleAfterAction(settingsRepo?.current ?: cfg)
-                        if (stay) ensureIdleWatchdogStarted()
-                        stay
-                    }
-                } else {
-                    copyToClipboard(ctx, text)
-                    val msg = "未命中可写输入框，已复制到剪贴板（${text.length} 字）"
-                    _lastStatusNote.value = msg
-                    AppDiagnostics.log(msg)
-                    ov.showSuccess("已复制，可粘贴") {
-                        val stay = shouldStayIdleAfterAction(settingsRepo?.current ?: cfg)
-                        if (stay) ensureIdleWatchdogStarted()
-                        stay
-                    }
+                val expectedPkg = snapshot?.packageName.orEmpty()
+                val insertResult = VoiceTypeAccessibilityService.injectTextIfPossible(text, snapshot)
+                ensureActive()
+                if (settingsRepo?.current?.masterEnabled != true) return@launch
+                val settings = settingsRepo?.current
+                if (settings?.contextEnabled == true && settings.sameDestination(cfg) && snapshot?.blockedByPrivacy == false &&
+                    expectedPkg.isNotBlank() && cfg.privacyBlacklist == settings.privacyBlacklist &&
+                    cfg.contextMaxChars == settings.contextMaxChars && insertResult == InsertResult.INSERTED) {
+                    sessionMemory.record(expectedPkg, text)
                 }
+                val result = when (insertResult) {
+                    InsertResult.INSERTED -> "已输入"
+                    InsertResult.COPIED -> "已复制，可粘贴"
+                    InsertResult.CLIP_CHANGED -> "已存入转写备份"
+                    InsertResult.TARGET_CHANGED -> "输入框已切换，已备份"
+                    InsertResult.WRONG_APP, InsertResult.NEEDS_COPY ->
+                        if (!copyToClipboard(ctx, text)) "已存入转写备份"
+                        else if (insertResult == InsertResult.WRONG_APP) "已切应用，文本已复制"
+                        else "已复制，可粘贴"
+                }
+                val msg = "$result（${text.length} 字）"
+                _lastStatusNote.value = msg
+                AppDiagnostics.log(msg)
+                ov.showSuccess(result) {
+                    val stay = shouldStayIdleAfterAction(settingsRepo?.current ?: cfg)
+                    if (stay) ensureIdleWatchdogStarted()
+                    stay
+                }
+            } catch (e: CancellationException) {
+                if (historyOnly) _lastStatusNote.value = "已取消上段录音重试"
+                throw e
             } catch (e: TranscriptionException) {
-                isTranscribing = false
-                Log.e(TAG, "转写失败: ${e.message}", e)
+                ensureActive()
+                Log.e(TAG, "转写失败: ${e.message}")
                 _lastStatusNote.value = "转写失败：${e.message}"
-                AppDiagnostics.logError("transcribe", e)
+                AppDiagnostics.log(_lastStatusNote.value)
                 Toast.makeText(ctx, e.message, Toast.LENGTH_SHORT).show()
-                ov.showError("转写失败", canRetry = true) {
+                if (!historyOnly) ov.showError("转写失败", canRetry = true) {
                     val stay = shouldStayIdleAfterAction(settingsRepo?.current ?: cfg)
                     if (stay) ensureIdleWatchdogStarted()
                     stay
                 }
             } catch (t: Throwable) {
-                isTranscribing = false
-                Log.e(TAG, "转写异常", t)
-                _lastStatusNote.value = "处理异常：${t.message}"
+                ensureActive()
+                Log.e(TAG, "转写异常: ${t.javaClass.simpleName}")
+                _lastStatusNote.value = when (t) {
+                    is java.net.SocketTimeoutException -> "请求超时，可重试上段录音"
+                    is IllegalArgumentException -> "请检查密钥和接口地址格式"
+                    else -> "请求失败，请检查网络和接口设置"
+                }
                 AppDiagnostics.logError("transcribeThrowable", t)
-                ov.showError("网络异常", canRetry = true) {
+                if (historyOnly) Toast.makeText(ctx, _lastStatusNote.value, Toast.LENGTH_SHORT).show()
+                else ov.showError("网络异常", canRetry = true) {
                     val stay = shouldStayIdleAfterAction(settingsRepo?.current ?: cfg)
                     if (stay) ensureIdleWatchdogStarted()
                     stay
                 }
             } finally {
-                isTranscribing = false
+                deliveryJob = null
+                if (historyOnly) {
+                    _replaying.value = false
+                    onAccessibilityHostAvailable()
+                    VoiceTypeAccessibilityService.refreshInput()
+                }
             }
         }
+        deliveryJob = job
+        job.start()
     }
 
-    private fun copyToClipboard(ctx: Context, text: String) {
-        try {
+    private fun copyToClipboard(ctx: Context, text: String): Boolean {
+        return try {
             val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("VoiceType", text))
+            true
         } catch (_: Throwable) {
+            false
         }
     }
 

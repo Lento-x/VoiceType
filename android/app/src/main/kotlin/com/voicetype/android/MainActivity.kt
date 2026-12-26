@@ -4,9 +4,11 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.lifecycle.ViewModelProvider
 import com.voicetype.android.data.SettingsRepository
 import com.voicetype.android.service.VoiceTypeEngine
 import com.voicetype.android.ui.VoiceTypeRootScreen
+import com.voicetype.android.ui.VoiceTypeDrafts
 import com.voicetype.android.ui.theme.VoiceTypeTheme
 import com.voicetype.android.util.AccessibilityAutoHealer
 import com.voicetype.android.util.AppDiagnostics
@@ -23,9 +25,10 @@ class MainActivity : ComponentActivity() {
             AccessibilityAutoHealer.ensureAccessibilityEnabledIfPermitted(applicationContext, forceNow = true)
         }
         enableEdgeToEdge()
+        val drafts = ViewModelProvider(this)[VoiceTypeDrafts::class.java]
         setContent {
             VoiceTypeTheme {
-                VoiceTypeRootScreen(repo = repo)
+                VoiceTypeRootScreen(repo, drafts)
             }
         }
     }

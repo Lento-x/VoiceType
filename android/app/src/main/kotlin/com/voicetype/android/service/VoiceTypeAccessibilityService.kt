@@ -12,8 +12,6 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
@@ -27,6 +25,17 @@ import com.voicetype.android.data.VoiceTypeConfig
 import com.voicetype.android.util.AccessibilityAutoHealer
 import com.voicetype.android.util.AppDiagnostics
 import com.voicetype.android.util.PermissionHelper
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.lang.ref.WeakReference
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,19 +43,22 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.abs
 
 /**
- * 纯粹、轻量的输入框焦点探针与文字直填通道（不持有悬浮窗、不持有录音线程、不拉起任何前台服务）：
+ * 输入框焦点探针与文字直填通道。持有透明锚点，可将自身提升为 specialUse 前台服务。
+ * 录音和独立悬浮窗的生命周期交由 VoiceTypeEngine 管理。
  * - 只负责感知“用户当前是否真正点进了某个输入框”，并把状态汇报给软件自身的 VoiceTypeEngine；
  * - 严格过滤未聚焦输入框、桌面 Launcher 与键盘收起状态：没点进输入框绝不弹窗，收起键盘或回到桌面立即收起；
  * - 转写完成后受 VoiceTypeEngine 委托，将文字直接写入光标所在输入框。
  */
 class VoiceTypeAccessibilityService : AccessibilityService() {
 
-    private val mainHandler = Handler(Looper.getMainLooper())
     private var launcherPackages: Set<String> = emptySet()
 
     private var savedEditNode: AccessibilityNodeInfo? = null
     private var lastValidEditableBounds: Rect? = null
     private var keepAlivePixelView: View? = null
+    private var pendingClipboardRestore: Job? = null
+    private var pendingClipLabel: String? = null
+    private var pendingOriginalClip: ClipData? = null
 
     // 软键盘开合状态追踪：解决 Android 收起键盘后 EditText.isFocused 仍残留 true 导致悬浮球不消失的问题
     private var wasImeOpen: Boolean = false
@@ -59,6 +71,9 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         try {
             super.onServiceConnected()
             VoiceTypeEngine.init(applicationContext)
+            // 有些系统快速重绑会复用同一个 Service 实例，但旧窗口令牌已被收回。
+            if (instance === this || keepAlivePixelView != null) releaseConnection()
+            if (probes.coroutineContext[Job]?.isActive != true) probes = newProbeScope()
             if (!SettingsRepository.getInstance(applicationContext).current.masterEnabled) {
                 disableSelfQuietly()
                 return
@@ -68,7 +83,9 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
             _isConnected.value = true
             attachLiTiaotiaoKeepAlivePixel()
             promoteSelfToForegroundQuietly()
-            AppDiagnostics.log("无障碍探针已连接（已挂载李跳跳同款防冻结透明锚点 + 前台提权）")
+            VoiceTypeEngine.onAccessibilityHostAvailable()
+            requestProbe()
+            AppDiagnostics.log(if (keepAlivePixelView != null) "无障碍服务已连接，透明锚点已挂载" else "无障碍服务已连接，透明锚点不可用")
             Log.i(TAG, "VoiceTypeAccessibilityService 探针已连接")
         } catch (t: Throwable) {
             AppDiagnostics.logError("onServiceConnected", t)
@@ -76,10 +93,8 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 李跳跳（LttService）在 OriginOS 7 / Android 17 上连续存活数天的核心秘诀：
-     * 挂载一个 1x1 全透明、不可聚焦、不可触摸（完全穿透不挡任何手势）的 TYPE_ACCESSIBILITY_OVERLAY 像素锚点，
-     * 让 WindowProcessController.hasVisibleWindows() 恒为 true，将进程永久锁定在 vis (VISIBLE_APP_ADJ) 级别，
-     * 从内核层面彻底免疫 OriginOS 墓碑冻结与后台查杀；真正的语音按钮仍由 VoiceTypeEngine 独立按需弹出/隐藏。
+     * 保留 OriginOS 适配采用的 1×1 透明、不可聚焦、不可触摸的无障碍锚点。
+     * 它降低部分机型的冻结概率，实际调度由系统决定。输入按钮独立显示或隐藏。
      */
     private fun attachLiTiaotiaoKeepAlivePixel() {
         if (keepAlivePixelView != null) return
@@ -113,15 +128,13 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         keepAlivePixelView = null
         try {
             val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            if (v.isAttachedToWindow) {
-                wm.removeViewImmediate(v)
-            }
+            wm.removeViewImmediate(v)
         } catch (_: Throwable) {
         }
     }
 
     private fun disableSelfQuietly() {
-        detachLiTiaotiaoKeepAlivePixel()
+        releaseConnection()
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Throwable) {
@@ -135,7 +148,7 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
     /** 参照李跳跳做法：直接将 AccessibilityService 自身提升为 Foreground Service，脱离 Cached 冻结队列。 */
     private fun promoteSelfToForegroundQuietly() {
         try {
-            val notif = AccessibilityAutoHealer.buildResidentNotification(applicationContext)
+            val notif = AccessibilityAutoHealer.buildResidentNotification(applicationContext, VoiceRecordingService.statusText)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
                     AccessibilityAutoHealer.NOTIFICATION_ID,
@@ -153,7 +166,9 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         // 阻止最近任务移除时系统连带注销无障碍服务
-        promoteSelfToForegroundQuietly()
+        if (SettingsRepository.getInstance(this).current.masterEnabled) {
+            promoteSelfToForegroundQuietly()
+        }
         super.onTaskRemoved(rootIntent)
     }
 
@@ -162,70 +177,133 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         VoiceTypeEngine.onScreenConfigChanged()
     }
 
+    // Android 的节点查询是同步 Binder 调用，失效节点可能阻塞约 5 秒。
+    // 读取、匹配和写入节点串行执行。主线程只排队、更新缓存的几何信息和操作悬浮窗。
+    private val nodeDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private fun newProbeScope() = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var probes = newProbeScope()
+    private var lastInput = InputEvaluation()
+    private var processing = false
+    private var refreshPending = false
+    private var pendingClick: AccessibilityEvent? = null
+
+    @Suppress("DEPRECATION")
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null) return
+        if (event == null || instance !== this) return
         try {
-            val eventPkg = event.packageName?.toString().orEmpty()
-            if (eventPkg == "com.android.systemui") return
-
-            val eventSource = try {
-                event.source
-            } catch (_: Throwable) {
-                null
+            if (event.packageName?.toString() == "com.android.systemui") return
+            if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+                // 仅点击事件需要 source 来适配非标准输入框。框架会在回调返回后复用原事件。
+                pendingClick?.recycle()
+                pendingClick = AccessibilityEvent.obtain(event)
             }
-
-            // 注意：在平板小窗模式（Freeform）下，桌面 Launcher 仍在底层，不能只凭单条事件包名就判为桌面，
-            // 统一交由 evaluateActiveInput 结合多窗口焦点/层级来精准裁决。
-            val evaluation = evaluateActiveInput(
-                eventSource = eventSource,
-                eventType = event.eventType,
-                isPolling = false,
-            )
-
-            if (evaluation.onLauncherDesktop) {
-                resetFocusTracking()
-                VoiceTypeEngine.onExitInputImmediate("当前处于桌面 (${evaluation.activePackage})")
-                return
-            }
-
-            if (evaluation.imeJustClosed) {
-                VoiceTypeEngine.onExitInputImmediate("软键盘已收起")
-                return
-            }
-
-            if (evaluation.editableNode != null) {
-                saveEditNodeCopy(evaluation.editableNode)
-                if (evaluation.editableBounds != null && !evaluation.editableBounds.isEmpty) {
-                    lastValidEditableBounds = Rect(evaluation.editableBounds)
-                }
-            }
-
-            VoiceTypeEngine.onInputStateReported(
-                isInputActive = evaluation.isActive,
-                packageName = evaluation.activePackage,
-                anchorBounds = evaluation.editableBounds,
-                imeBounds = evaluation.imeBounds,
-                isPassword = evaluation.isPasswordFocused,
-                explicitTap = evaluation.explicitTapOnEditable,
-            )
+            requestProbe()
         } catch (t: Throwable) {
             AppDiagnostics.logError("onAccessibilityEvent", t)
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun requestProbe() {
+        refreshPending = true
+        if (processing || instance !== this) return
+        processing = true
+        val connection = probes
+        connection.launch {
+            try {
+                while (refreshPending && instance === this@VoiceTypeAccessibilityService) {
+                    refreshPending = false
+                    val click = pendingClick
+                    pendingClick = null
+                    try {
+                        val result = withContext(nodeDispatcher) {
+                            try {
+                                probeFocus(click)
+                            } finally {
+                                click?.recycle()
+                            }
+                        }
+                        if (instance !== this@VoiceTypeAccessibilityService ||
+                            !SettingsRepository.getInstance(applicationContext).current.masterEnabled) break
+                        lastInput = result
+                        when {
+                            result.onLauncherDesktop -> VoiceTypeEngine.onExitInputImmediate("当前处于桌面")
+                            result.imeJustClosed -> VoiceTypeEngine.onExitInputImmediate("软键盘已收起")
+                            else -> VoiceTypeEngine.onInputStateReported(
+                                isInputActive = result.isActive,
+                                packageName = result.activePackage,
+                                anchorBounds = result.editableBounds,
+                                imeBounds = result.imeBounds,
+                                isPassword = result.isPasswordFocused,
+                                explicitTap = result.explicitTapOnEditable,
+                            )
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (t: Throwable) {
+                        AppDiagnostics.logError("focusProbe", t)
+                    }
+                }
+            } finally {
+                if (probes === connection) processing = false
+            }
+        }
+    }
+
+    private fun probeFocus(click: AccessibilityEvent?): InputEvaluation {
+        // 小窗和分屏中 Launcher 可能始终在底层，仍按真实窗口焦点和层级判断桌面。
+        val result = evaluateActiveInput(
+            eventSource = try { click?.source } catch (_: Exception) { null },
+            eventType = click?.eventType ?: AccessibilityEvent.TYPE_WINDOWS_CHANGED,
+            isPolling = click == null,
+        )
+        if (result.onLauncherDesktop || result.isPasswordFocused) resetFocusTracking()
+        else if (result.editableNode != null) {
+            saveEditNodeCopy(result.editableNode)
+            result.editableBounds?.takeUnless { it.isEmpty }?.let { lastValidEditableBounds = Rect(it) }
+        }
+        return result.copy(editableNode = null, identity = result.editableNode?.identity())
     }
 
     override fun onInterrupt() {
         AppDiagnostics.log("无障碍探针收到系统中断回调")
     }
 
-    override fun onDestroy() {
+    @Suppress("DEPRECATION")
+    private fun releaseConnection() {
+        if (probes.coroutineContext[Job]?.isActive != true) return
         try {
-            if (instance === this) instance = null
-            _isConnected.value = false
             detachLiTiaotiaoKeepAlivePixel()
-            clearSavedEditNode()
-            VoiceTypeEngine.onExitInputImmediate("无障碍探针已关闭")
-        } catch (_: Throwable) {
+            probes.cancel()
+            processing = false
+            refreshPending = false
+            lastInput = InputEvaluation()
+            pendingClick?.recycle()
+            pendingClick = null
+            CoroutineScope(nodeDispatcher).launch {
+                lastFocusedPackage = ""
+                lastValidEditableBounds = null
+                resetFocusTracking()
+            }
+            val current = instance === this
+            if (current) {
+                instance = null
+                _isConnected.value = false
+            }
+            VoiceTypeEngine.onAccessibilityHostDestroyed(this)
+            if (current) VoiceTypeEngine.onExitInputImmediate("无障碍探针已关闭")
+        } catch (t: Throwable) {
+            AppDiagnostics.logError("releaseConnection", t)
         }
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        releaseConnection()
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        releaseConnection()
         super.onDestroy()
     }
 
@@ -242,6 +320,7 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
     private data class InputEvaluation(
         val isActive: Boolean = false,
         val editableNode: AccessibilityNodeInfo? = null,
+        val identity: InputIdentity? = null,
         val editableBounds: Rect? = null,
         val imeBounds: Rect? = null,
         val activePackage: String = "",
@@ -256,6 +335,7 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         eventType: Int,
         isPolling: Boolean,
     ): InputEvaluation {
+        if (VoiceTypeEngine.editingApiKey) return InputEvaluation(isPasswordFocused = true, activePackage = packageName)
         val density = resources.displayMetrics.density
         val minImeHeightPx = (110f * density).toInt()
 
@@ -337,7 +417,7 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
                 .thenByDescending { it.layer }
         )
 
-        val appRoots = appEntries.map { it.root }.toMutableList()
+        val appRoots = appEntries.take(1).map { it.root }.toMutableList()
         var topAppPackage = appEntries.firstOrNull()?.pkg.orEmpty()
 
         if (appRoots.isEmpty()) {
@@ -370,6 +450,10 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         // 若切换到了另一个 App，重置上一次的键盘收起标记
         if (topAppPackage.isNotBlank() && topAppPackage != lastFocusedPackage) {
             lastFocusedPackage = topAppPackage
+            clearSavedEditNode()
+            lastValidEditableBounds = null
+            justClickedEditableBounds = null
+            justClickedEditableUntilMs = 0L
             if (imeBounds == null) {
                 keyboardDismissedAfterFocus = false
                 justClickedEditableUntilMs = 0L
@@ -379,7 +463,8 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         // 2. 检查本次是否是用户刚刚手指点中了一个可编辑输入框（专治 QQ / 微信自定义容器）
         var tappedEditable: AccessibilityNodeInfo? = null
         val sourceRect = Rect()
-        if (!isPolling && eventType == AccessibilityEvent.TYPE_VIEW_CLICKED && eventSource != null) {
+        if (!isPolling && eventType == AccessibilityEvent.TYPE_VIEW_CLICKED && eventSource != null &&
+            eventSource.windowId == appRoots.firstOrNull()?.windowId) {
             try {
                 eventSource.getBoundsInScreen(sourceRect)
             } catch (_: Throwable) {
@@ -404,11 +489,7 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         }
 
         if (tappedEditable != null) {
-            val isPwd = try {
-                tappedEditable.isPassword
-            } catch (_: Throwable) {
-                false
-            }
+            val isPwd = tappedEditable.protectedField
             if (isPwd) {
                 return InputEvaluation(isPasswordFocused = true, activePackage = topAppPackage)
             }
@@ -457,11 +538,7 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
             }
             val candidate = findEditableInAncestors(focused)
             if (candidate != null) {
-                val isPwd = try {
-                    candidate.isPassword
-                } catch (_: Throwable) {
-                    false
-                }
+                val isPwd = candidate.protectedField
                 if (isPwd) {
                     passwordFocused = true
                     break
@@ -478,7 +555,10 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         // 5. 若软键盘当前明确打开（imeBounds != null），即使 QQ 未上报 FOCUS_INPUT，也可从可见输入框定位
         if (imeBounds != null) {
             val target = focusedEditable ?: appRoots.firstNotNullOfOrNull { root ->
-                pickBestEditableFromList(collectVisibleEditableNodes(root), lastValidEditableBounds)
+                inferVisibleInput(root)
+            }
+            if (target?.protectedField == true) {
+                return InputEvaluation(isPasswordFocused = true, activePackage = topAppPackage)
             }
             if (target != null) {
                 val r = Rect()
@@ -548,7 +628,7 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
     private fun isNodeEditableCandidate(node: AccessibilityNodeInfo?): Boolean {
         if (node == null) return false
         return try {
-            if (node.isPassword) return false
+            if (node.protectedField) return false
             if (node.isEditable) return true
             val cls = node.className?.toString().orEmpty()
             if (cls.contains("EditText", ignoreCase = true)) return true
@@ -562,11 +642,7 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         var cur = node
         var depth = 0
         while (cur != null && depth <= 4) {
-            val isPwd = try {
-                cur.isPassword
-            } catch (_: Throwable) {
-                false
-            }
+            val isPwd = cur.protectedField
             if (isPwd) return cur
             if (isNodeEditableCandidate(cur)) return cur
             cur = try {
@@ -596,11 +672,7 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
                 } catch (_: Throwable) {
                     null
                 } ?: continue
-                val isPwd = try {
-                    child.isPassword
-                } catch (_: Throwable) {
-                    false
-                }
+                val isPwd = child.protectedField
                 if (isPwd) return child
                 if (isNodeEditableCandidate(child)) return child
                 findInChildren(child, depth + 1)?.let { return it }
@@ -611,7 +683,11 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         return findInChildren(node, 0)
     }
 
-    private fun collectVisibleEditableNodes(root: AccessibilityNodeInfo?, maxNodes: Int = 240): List<AccessibilityNodeInfo> {
+    private fun collectVisibleEditableNodes(
+        root: AccessibilityNodeInfo?,
+        maxNodes: Int = 240,
+        onProtected: (AccessibilityNodeInfo) -> Unit = {},
+    ): List<AccessibilityNodeInfo> {
         if (root == null) return emptyList()
         val result = mutableListOf<AccessibilityNodeInfo>()
         var visited = 0
@@ -625,12 +701,11 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
                 false
             }
             if (!visible) return
-            val isPwd = try {
-                node.isPassword
-            } catch (_: Throwable) {
-                false
+            val isPwd = node.protectedField
+            if (isPwd) {
+                onProtected(node)
+                return
             }
-            if (isPwd) return
 
             if (isNodeEditableCandidate(node)) {
                 val r = Rect()
@@ -661,6 +736,15 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
 
         walk(root, 0)
         return result
+    }
+
+    // 密码节点只用于否决不明确的推断。不能把它当成自绘输入框，也不访问它的内容。
+    private fun inferVisibleInput(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        var sensitive: AccessibilityNodeInfo? = null
+        val candidates = collectVisibleEditableNodes(root) { node ->
+            if (sensitive == null || node.isFocused) sensitive = node
+        }
+        return inferInput(pickBestEditableFromList(candidates, lastValidEditableBounds), sensitive) { it.isFocused }
     }
 
     private fun pickBestEditableFromList(
@@ -703,7 +787,7 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             emptyList()
         }
-        val appRoots = allWindows
+        val sortedApps = allWindows
             .filter {
                 try {
                     it.type == AccessibilityWindowInfo.TYPE_APPLICATION
@@ -732,6 +816,7 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
                     }
                 }
             )
+            .take(1)
             .mapNotNull {
                 try {
                     it.root
@@ -744,7 +829,11 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             null
         }
-        val primaryRoot = appRoots.firstOrNull() ?: activeRootFallback
+        val primaryRoot = sortedApps.firstOrNull() ?: activeRootFallback
+        // 只在最前应用中做四级回退，分屏时另一侧可能仍保留一个“聚焦”的编辑框。
+        val appRoots = listOfNotNull(primaryRoot)
+        val activePkg = primaryRoot?.packageName?.toString().orEmpty()
+        if (launcherPackages.contains(activePkg)) return null to primaryRoot
 
         // Tier 1: 当前 FOCUS_INPUT
         for (root in appRoots) {
@@ -754,12 +843,14 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
                 null
             }
             val editable = findEditableInAncestors(focused)
+            if (editable?.protectedField == true) return editable to primaryRoot
             if (editable != null && isNodeEditableCandidate(editable)) {
                 return editable to root
             }
         }
 
-        // Tier 2: 缓存节点刷新
+        // Tier 2: 缓存节点刷新。没有明确焦点时，先排除当前窗口里的密码框，再使用缓存。
+        var cachedCandidate: AccessibilityNodeInfo? = null
         val cached = savedEditNode
         if (cached != null) {
             val refreshed = try {
@@ -767,8 +858,13 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 false
             }
-            if (refreshed && isNodeEditableCandidate(cached) && cached.isVisibleToUser) {
-                return cached to primaryRoot
+            if (refreshed && cached.windowId == primaryRoot?.windowId &&
+                cached.packageName?.toString() == activePkg && isNodeEditableCandidate(cached) && cached.isVisibleToUser) {
+                if (cached.isFocused) {
+                    @Suppress("DEPRECATION")
+                    return AccessibilityNodeInfo.obtain(cached) to primaryRoot
+                }
+                cachedCandidate = cached
             }
         }
 
@@ -776,15 +872,17 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         for (root in appRoots) {
             val pkg = root.packageName?.toString().orEmpty()
             if (launcherPackages.contains(pkg)) continue
-            val candidates = collectVisibleEditableNodes(root)
-            val picked = pickBestEditableFromList(candidates, lastValidEditableBounds)
-            if (picked != null) {
-                return picked to root
+            val picked = inferVisibleInput(root)
+            if (picked != null && (picked.protectedField || picked.isFocused)) return picked to root
+            if (cachedCandidate != null) {
+                @Suppress("DEPRECATION")
+                return AccessibilityNodeInfo.obtain(cachedCandidate) to root
             }
+            if (picked != null) return picked to root
         }
 
         // Tier 4: activeRoot 兜底
-        if (activeRootFallback != null) {
+        if (activeRootFallback != null && activeRootFallback.windowId == primaryRoot?.windowId) {
             val pkg = activeRootFallback.packageName?.toString().orEmpty()
             if (!launcherPackages.contains(pkg)) {
                 val focused = try {
@@ -792,8 +890,8 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
                 } catch (_: Throwable) {
                     null
                 }
-                val editable = findEditableInAncestors(focused)
-                    ?: pickBestEditableFromList(collectVisibleEditableNodes(activeRootFallback), lastValidEditableBounds)
+                val editable = findEditableInAncestors(focused) ?: inferVisibleInput(activeRootFallback)
+                if (editable?.protectedField == true) return editable to activeRootFallback
                 if (editable != null && isNodeEditableCandidate(editable)) {
                     return editable to activeRootFallback
                 }
@@ -828,81 +926,116 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
 
     /**
      * 纯光标处无损插入（彻底禁用会覆盖整篇文档的 ACTION_SET_TEXT！）：
+     * - 核对目标应用包名：若用户在转写期间切换了别的 App，拒绝跨应用乱粘，交由引擎安全留在剪贴板；
      * - 只使用 ACTION_PASTE 在当前光标处纯追加/插入文字，绝不读取、绝不替换原文档中的任何既有段落、空行或 Markdown 格式；
-     * - 仅在焦点意外丢失时轻柔恢复焦点（且防止 selectAllOnFocus 误全选覆盖）；
-     * - 粘贴完成后 0.8s 自动还原你原本剪贴板里的内容（若期间你自己复制了新内容则不覆盖）。
+     * - 防护意外全文全选（selectAllOnFocus），粘贴完成后 0.8s 安全还原纯文本剪贴板。
      */
-    private suspend fun insertTextDirectlyInternal(textToInsert: String): String? {
-        val (target, _) = findBestTargetEditableNode()
-        if (target == null || !isNodeEditableCandidate(target)) return null
-
-        val wasAlreadyFocused = try {
-            target.isFocused
-        } catch (_: Throwable) {
-            false
+    private suspend fun insertTextDirectlyInternal(textToInsert: String, expected: ScreenContextSnapshot): InsertResult {
+        val expectedPackage = expected.packageName
+        val (target, root) = findBestTargetEditableNode()
+        if (VoiceTypeEngine.editingApiKey || target?.protectedField == true) return InsertResult.TARGET_CHANGED
+        if (target == null || !isNodeEditableCandidate(target)) return InsertResult.NEEDS_COPY
+        if (!sameInputApp(expectedPackage, target.packageName?.toString().orEmpty()) ||
+            !sameInputApp(expectedPackage, root?.packageName?.toString().orEmpty())) {
+            return InsertResult.WRONG_APP
         }
-        if (!wasAlreadyFocused) {
-            try {
-                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            } catch (_: Throwable) {
-            }
-            delay(75L)
-            try {
-                target.refresh()
-            } catch (_: Throwable) {
-            }
-            // 防护：若恢复焦点时某些编辑器触发了“自动全选(selectAllOnFocus)”，先把光标收拢到末尾，绝不覆盖全文！
-            try {
-                val selStart = target.textSelectionStart
-                val selEnd = target.textSelectionEnd
-                if (selStart >= 0 && selEnd > selStart) {
-                    val collapseArgs = Bundle().apply {
-                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, selEnd)
-                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, selEnd)
-                    }
-                    target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, collapseArgs)
-                    delay(30L)
-                }
-            } catch (_: Throwable) {
-            }
+        if (expected.inputIdentity != null && target.identity() != expected.inputIdentity) {
+            return InsertResult.TARGET_CHANGED
         }
 
-        // 严格只做「光标处纯插入（ACTION_PASTE）」，绝对禁止调用 ACTION_SET_TEXT 全文替换！
-        return try {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val prevClip = try {
-                cm.primaryClip
-            } catch (_: Throwable) {
-                null
-            }
-            cm.setPrimaryClip(ClipData.newPlainText("VoiceType", textToInsert))
+        // 重新聚焦、收拢选区、等剪贴板生效都会挂起。恢复时不能再信任旧的目标和选区。
+        fun stillTarget(): Boolean {
+            if (VoiceTypeEngine.editingApiKey || instance !== this ||
+                !SettingsRepository.getInstance(this).current.masterEnabled) return false
+            if (!target.refresh() || !target.isVisibleToUser || !isNodeEditableCandidate(target)) return false
+            val active = windows.firstOrNull {
+                it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused
+            }?.root ?: rootInActiveWindow ?: return false
+            if (active.windowId != target.windowId ||
+                !sameInputApp(expectedPackage, active.packageName?.toString().orEmpty())) return false
+            val focus = findEditableInAncestors(active.findFocus(AccessibilityNodeInfo.FOCUS_INPUT))
+            return focus == null || focus == target
+        }
+
+        currentCoroutineContext().ensureActive()
+        if (!target.isFocused) {
+            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             delay(75L)
-            val pasted = try {
-                target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-            } catch (t: Throwable) {
-                AppDiagnostics.logError("ACTION_PASTE", t)
-                false
+        }
+        if (!stillTarget()) return InsertResult.TARGET_CHANGED
+
+        val cursor = selectionEndToCollapse(target.textSelectionStart, target.textSelectionEnd)
+        if (cursor != null) {
+            val args = Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, cursor)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, cursor)
             }
-            if (pasted) {
-                if (prevClip != null) {
-                    mainHandler.postDelayed({
-                        try {
-                            val currentText = cm.primaryClip?.getItemAt(0)?.text?.toString()
-                            if (currentText == textToInsert) {
-                                cm.setPrimaryClip(prevClip)
-                            }
-                        } catch (_: Throwable) {
-                        }
-                    }, 800L)
+            if (!target.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)) return InsertResult.NEEDS_COPY
+            delay(30L)
+            if (!stillTarget()) return InsertResult.TARGET_CHANGED
+            if (target.textSelectionStart != cursor || target.textSelectionEnd != cursor) {
+                return InsertResult.NEEDS_COPY
+            }
+        }
+
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        fun readClip(): ClipData? = try { cm.primaryClip } catch (_: Exception) { null }
+        val previous = readClip()
+        // 连续两次粘贴时沿用第一次的原始剪贴板，避免把上一段临时转写当成用户原文。
+        val original = if (pendingClipLabel != null && previous?.description?.label == pendingClipLabel) {
+            pendingOriginalClip
+        } else {
+            previous?.takeIf { clip ->
+                clip.itemCount > 0 && (0 until clip.itemCount).all {
+                    clip.getItemAt(it).uri == null && clip.getItemAt(it).intent == null
                 }
-                "光标处纯插入"
-            } else {
-                // 若目标控件不支持 ACTION_PASTE，保留新文字在剪贴板中由用户安全粘贴，绝不冒险调用 ACTION_SET_TEXT！
-                null
             }
-        } catch (t: Throwable) {
-            AppDiagnostics.logError("ACTION_PASTE_OUTER", t)
-            null
+        }
+        val label = "VoiceType-" + SystemClock.elapsedRealtimeNanos()
+        currentCoroutineContext().ensureActive()
+        if (VoiceTypeEngine.editingApiKey) return InsertResult.TARGET_CHANGED
+        cm.setPrimaryClip(ClipData.newPlainText(label, textToInsert))
+        pendingClipboardRestore?.cancel()
+        pendingClipboardRestore = null
+        pendingClipLabel = null
+        pendingOriginalClip = null
+
+        fun restoreIfUnchanged() {
+            try {
+                if (readClip()?.description?.label == label) {
+                    if (original != null) cm.setPrimaryClip(original)
+                    else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) cm.clearPrimaryClip()
+                }
+            } catch (_: Exception) { }
+        }
+        try {
+            delay(75L)
+            val current = readClip()
+            if (current != null && current.description.label != label) return InsertResult.CLIP_CHANGED
+            if (!stillTarget() || selectionEndToCollapse(target.textSelectionStart, target.textSelectionEnd) != null) {
+                restoreIfUnchanged()
+                return InsertResult.TARGET_CHANGED
+            }
+            currentCoroutineContext().ensureActive()
+            if (!target.performAction(AccessibilityNodeInfo.ACTION_PASTE)) return InsertResult.COPIED
+            if (original != null) {
+                pendingClipLabel = label
+                pendingOriginalClip = original
+                pendingClipboardRestore = CoroutineScope(nodeDispatcher).launch {
+                    delay(800L)
+                    restoreIfUnchanged()
+                    pendingClipLabel = null
+                    pendingOriginalClip = null
+                    pendingClipboardRestore = null
+                }
+            }
+            return InsertResult.INSERTED
+        } catch (e: CancellationException) {
+            restoreIfUnchanged()
+            throw e
+        } catch (e: Exception) {
+            AppDiagnostics.logError("ACTION_PASTE", e)
+            return InsertResult.COPIED
         }
     }
 
@@ -910,7 +1043,10 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
         private const val TAG = "VoiceTypeA11y"
 
         @Volatile
-        private var instance: VoiceTypeAccessibilityService? = null
+        private var reference = WeakReference<VoiceTypeAccessibilityService>(null)
+        private var instance: VoiceTypeAccessibilityService?
+            get() = reference.get()
+            set(value) { reference = WeakReference(value) }
 
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
@@ -921,75 +1057,67 @@ class VoiceTypeAccessibilityService : AccessibilityService() {
             instance?.disableSelfQuietly()
         }
 
-        /** 供 VoiceTypeEngine 待命巡检：当前是否仍真正处于活跃输入框内。 */
-        fun pollIsInputStillActive(): Boolean {
-            val svc = instance ?: return false
-            return try {
-                val eval = svc.evaluateActiveInput(
-                    eventSource = null,
-                    eventType = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-                    isPolling = true,
-                )
-                !eval.onLauncherDesktop && !eval.imeJustClosed && !eval.isPasswordFocused && eval.isActive
-            } catch (_: Throwable) {
-                false
-            }
+        /** 巡检不在主线程等待远端窗口。事件和 650ms 巡检共用一个串行队列。 */
+        fun refreshInput() {
+            instance?.requestProbe()
         }
 
-        fun inspectCurrentFocusBounds(): Pair<Rect?, Rect?>? {
-            val svc = instance ?: return null
-            return try {
-                val eval = svc.evaluateActiveInput(
-                    eventSource = null,
-                    eventType = AccessibilityEvent.TYPE_VIEW_FOCUSED,
-                    isPolling = true,
-                )
-                if (eval.editableNode != null) {
-                    svc.saveEditNodeCopy(eval.editableNode)
-                }
-                eval.editableBounds to eval.imeBounds
-            } catch (_: Throwable) {
-                null
-            }
+        fun isInputStillActive(): Boolean = instance?.lastInput?.isActive == true
+
+        fun inspectCurrentFocusBounds(): Pair<Rect?, Rect?>? =
+            instance?.lastInput?.let { it.editableBounds to it.imeBounds }
+
+        fun currentInputTarget(): ScreenContextSnapshot {
+            val input = instance?.lastInput
+            return ScreenContextSnapshot(
+                packageName = input?.takeIf { !it.isPasswordFocused && !it.onLauncherDesktop }?.activePackage.orEmpty(),
+                blockedByPrivacy = true,
+                inputIdentity = input?.identity,
+            )
         }
 
-        fun captureContextForRecording(
-            cfg: VoiceTypeConfig,
-            fallbackPkg: String,
-        ): Pair<ScreenContextSnapshot, String> {
-            val svc = instance ?: return ScreenContextSnapshot(packageName = fallbackPkg) to ""
-            return try {
-                val (targetEdit, appRoot) = svc.findBestTargetEditableNode()
-                if (targetEdit != null) {
-                    svc.saveEditNodeCopy(targetEdit)
-                }
-                val pkg = appRoot?.packageName?.toString()?.takeIf { it.isNotBlank() } ?: fallbackPkg
-                val snapshot = if (cfg.contextEnabled) {
+        suspend fun captureContextForRecording(
+            cfg: VoiceTypeConfig, fallback: ScreenContextSnapshot,
+        ): ScreenContextSnapshot {
+            val expectedPackage = fallback.packageName
+            val svc = instance ?: return fallback
+            return withContext(svc.nodeDispatcher) {
+                try {
+                    if (instance !== svc || !cfg.contextEnabled) return@withContext fallback
+                    val (target, root) = svc.findBestTargetEditableNode()
+                    val pkg = root?.packageName?.toString().orEmpty()
+                    if (pkg == svc.packageName || !sameInputApp(expectedPackage, pkg) ||
+                        target?.protectedField == true || instance !== svc) return@withContext fallback
+                    if (fallback.inputIdentity != null && target?.identity() != fallback.inputIdentity) return@withContext fallback
+                    if (target != null) svc.saveEditNodeCopy(target)
                     ScreenContextExtractor.capture(
-                        root = appRoot,
-                        focusedEdit = targetEdit,
-                        packageName = pkg,
-                        blacklist = cfg.privacyBlacklist,
-                        memory = VoiceTypeEngine.sessionMemory,
+                        root = root, focusedEdit = target, packageName = pkg,
+                        blacklist = cfg.privacyBlacklist, memory = VoiceTypeEngine.sessionMemory,
                         maxChars = cfg.contextMaxChars,
-                    )
-                } else {
-                    ScreenContextSnapshot(packageName = pkg)
+                    ).copy(inputIdentity = fallback.inputIdentity ?: target?.identity())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    AppDiagnostics.logError("captureContext", t)
+                    fallback
                 }
-                snapshot to snapshot.formatForPrompt(cfg.contextMaxChars)
-            } catch (t: Throwable) {
-                AppDiagnostics.logError("captureContext", t)
-                ScreenContextSnapshot(packageName = fallbackPkg) to ""
             }
         }
 
-        suspend fun injectTextIfPossible(text: String): String? {
-            val svc = instance ?: return null
+        internal suspend fun injectTextIfPossible(text: String, expected: ScreenContextSnapshot?): InsertResult {
+            if (VoiceTypeEngine.editingApiKey) return InsertResult.TARGET_CHANGED
+            if (expected == null || expected.packageName.isBlank()) return InsertResult.NEEDS_COPY
+            val svc = instance ?: return InsertResult.NEEDS_COPY
             return try {
-                svc.insertTextDirectlyInternal(text)
+                withContext(svc.nodeDispatcher) {
+                    if (instance !== svc) InsertResult.NEEDS_COPY
+                    else svc.insertTextDirectlyInternal(text, expected)
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 AppDiagnostics.logError("injectText", t)
-                null
+                InsertResult.NEEDS_COPY
             }
         }
     }

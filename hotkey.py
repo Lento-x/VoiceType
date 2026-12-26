@@ -80,8 +80,8 @@ def parse_hotkey_spec(spec: str) -> list[frozenset[int]]:
     if not cleaned:
         cleaned = "alt_r"
 
-    parts = [p for p in cleaned.split("+") if p]
-    if not parts:
+    parts = cleaned.split("+")
+    if not all(parts):
         raise ValueError(f"无效的快捷键配置: {spec!r}")
 
     groups: list[frozenset[int]] = []
@@ -94,6 +94,8 @@ def parse_hotkey_spec(spec: str) -> list[frozenset[int]]:
             raise ValueError(
                 f"不支持的快捷键名称: {part!r}（支持 alt_r / f2 / f8 / ctrl_r / caps_lock / ctrl+alt 等）"
             )
+        if any(groups[-1] & previous for previous in groups[:-1]):
+            raise ValueError("组合键包含重复按键，请使用不同的按键。")
     return groups
 
 
@@ -185,11 +187,15 @@ class HoldHotkeyListener:
         """热更新快捷键配置。"""
         new_groups = parse_hotkey_spec(hotkey)
         with self._lock:
+            if set(new_groups) != set(self._vk_groups):
+                # 更新键位时结束已按下的旧组合；仅改其他设置时保留按键状态。
+                if self._is_active:
+                    self._event_queue.put("release")
+                self._pressed_vks.clear()
+                self._is_active = False
             self._hotkey_spec = hotkey
             self._vk_groups = new_groups
             self._suppress_hotkey = bool(suppress_hotkey) and len(new_groups) == 1
-            self._pressed_vks.clear()
-            self._is_active = False
         logger.info("快捷键已更新为: %s (suppress=%s)", hotkey, self._suppress_hotkey)
 
     def _is_combo_satisfied(self) -> bool:

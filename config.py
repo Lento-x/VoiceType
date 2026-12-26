@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import os
 import re
 import shutil
 import sys
+from hashlib import sha256
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import yaml
-from dotenv import load_dotenv
+from dotenv import dotenv_values
+
+from provider_catalog import BUILTINS, custom_profiles
 
 logger = logging.getLogger(__name__)
 
+APP_VERSION = "2.0.0"
 VALID_PROVIDERS = ("bailian", "gemini", "deepseek")
 VALID_MODES = ("smart", "verbatim")
 
@@ -107,6 +113,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
         "gemini": {
             "api_key": "",
+            "base_url": "https://generativelanguage.googleapis.com",
             "model": "gemini-helium",
             "timeout": 60,
         },
@@ -150,14 +157,50 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
-def resolve_secret(configured_value: str | None, env_names: tuple[str, ...]) -> str:
+def _normalize(data: dict[str, Any], defaults: dict[str, Any]) -> None:
+    """Keep unrelated extension fields, while preventing malformed YAML from crashing startup."""
+    for name, default in defaults.items():
+        value = data.get(name)
+        if isinstance(default, dict):
+            if not isinstance(value, dict):
+                data[name] = copy.deepcopy(default)
+            else:
+                _normalize(value, default)
+        elif isinstance(default, list):
+            data[name] = [str(v) for v in value if isinstance(v, (str, int, float))] if isinstance(value, list) else list(default)
+        elif isinstance(default, bool):
+            if not isinstance(value, bool):
+                data[name] = {"true": True, "false": False, "0": False, "1": True}.get(str(value).lower(), default)
+        elif isinstance(default, (int, float)):
+            try:
+                # Do not coerce fractional durations to whole seconds.
+                number = float(value)
+                if not math.isfinite(number) or number < 0:
+                    raise ValueError
+                if name in {"sample_rate", "channels", "timeout", "max_duration_seconds"} and number < 1:
+                    raise ValueError
+                data[name] = int(number) if number.is_integer() else number
+            except (TypeError, ValueError, OverflowError):
+                data[name] = default
+        elif isinstance(default, str) and not isinstance(value, str):
+            data[name] = default if value is None or isinstance(value, (list, dict)) else str(value)
+
+
+def resolve_secret(configured_value: str | None, env_names: tuple[str, ...],
+                   file_values: dict[str, str] | None = None) -> str:
     """解析 API Key：支持 config.yaml 明文、${ENV_VAR} 占位符或环境变量/.env。"""
     raw = (configured_value or "").strip()
     if raw:
         match = _ENV_VAR_PATTERN.match(raw)
-        if match:
-            return os.getenv(match.group(1), "").strip()
-        return raw
+        if not match:
+            return raw
+        env_names = (match.group(1),)
+    # A provider may have two aliases. Prefer either file entry over inherited keys.
+    if file_values:
+        for env_name in env_names:
+            value = file_values.get(env_name.upper(), "").strip()
+            if value:
+                return value
     for env_name in env_names:
         val = os.getenv(env_name, "").strip()
         if val:
@@ -171,9 +214,12 @@ class ConfigManager:
     def __init__(self, config_path: Path | None = None, env_path: Path | None = None) -> None:
         self.app_dir = get_app_dir()
         self.config_path = config_path or (self.app_dir / "config.yaml")
-        self.env_path = env_path or (self.app_dir / ".env")
+        self.env_path = env_path or self.config_path.with_name(".env")
+        self._file_values: dict[str, str] = {}
         self.data: dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
         self.created_from_example: bool = False
+        self._loaded_digest: bytes | None = None
+        self.load_error = ""
         self.load()
 
     def ensure_config_exists(self) -> bool:
@@ -198,69 +244,105 @@ class ConfigManager:
 
     def load(self) -> dict[str, Any]:
         """加载 .env 与 config.yaml，并与默认配置深度合并。"""
-        if self.env_path.exists():
-            load_dotenv(dotenv_path=self.env_path, override=True)
-        else:
-            load_dotenv(override=False)
-
         self.created_from_example = self.ensure_config_exists()
 
-        loaded: dict[str, Any] = {}
+        # A deleted .env must not leave a secret in os.environ for the rest of the
+        # process or cause a search in an unrelated parent directory.
         try:
-            with self.config_path.open("r", encoding="utf-8") as f:
-                parsed = yaml.safe_load(f)
-                if isinstance(parsed, dict):
-                    loaded = parsed
-        except Exception as exc:
-            logger.error("读取配置文件失败 (%s)，将回退至默认配置: %s", self.config_path, exc)
+            file_values = {
+                key.upper(): value for key, value in dotenv_values(self.env_path, encoding="utf-8-sig").items()
+                if value
+            } if self.env_path.is_file() else {}
+        except (OSError, UnicodeError) as exc:
+            self.load_error = "无法读取 .env，请检查文件权限和 UTF-8 编码后重新加载。"
+            logger.error("读取密钥文件失败，保留上次有效设置 (%s)", type(exc).__name__)
+            return self.data
 
-        self.data = _deep_merge(DEFAULT_CONFIG, loaded)
+        try:
+            content = self.config_path.read_bytes()
+            parsed = yaml.safe_load(content.decode("utf-8-sig"))
+            if parsed is not None and not isinstance(parsed, dict):
+                raise ValueError("配置根节点必须是字典")
+            data = _deep_merge(DEFAULT_CONFIG, parsed or {})
+            _normalize(data, DEFAULT_CONFIG)
+        except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
+            self.load_error = "无法读取 config.yaml，请检查文件格式后重新加载。"
+            logger.error("读取配置文件失败，保留上次有效设置 (%s)", type(exc).__name__)
+            return self.data
+
+        self.load_error = ""
+        self._file_values = file_values
+        self._loaded_digest = sha256(content).digest()
+        self.data = data
+        from hotkey import parse_hotkey_spec
+        try:
+            parse_hotkey_spec(data["hotkey"])
+            data["hotkey"] = data["hotkey"].strip() or DEFAULT_CONFIG["hotkey"]
+        except ValueError:
+            logger.warning("快捷键格式无效，使用右 Alt")
+            data["hotkey"] = DEFAULT_CONFIG["hotkey"]
+        if data["min_duration_seconds"] >= data["max_duration_seconds"]:
+            data["min_duration_seconds"] = DEFAULT_CONFIG["min_duration_seconds"]
+        data["context"]["max_chars"] = max(100, min(3000, int(data["context"]["max_chars"])))
+        data["ui"]["opacity"] = max(0.35, min(1.0, data["ui"]["opacity"]))
+        if not isinstance(data["audio"]["device"], (int, str)):
+            data["audio"]["device"] = None
 
         # 规范化校验
-        if self.data.get("provider") not in VALID_PROVIDERS:
-            logger.warning("未知 provider=%r，回退为 bailian", self.data.get("provider"))
+        if str(data.get("provider", "")).startswith("custom_") and data["provider"] not in self.provider_labels():
+            # Missing custom credentials must not reroute voice recordings to a different account.
+            logger.warning("已选的自定义供应商不可用，请重新选择服务")
+        elif not isinstance(self.data.get("provider"), str) or self.data.get("provider") not in self.provider_labels():
+            logger.warning("未识别的服务，回退为 bailian")
             self.data["provider"] = "bailian"
         if self.data.get("mode") not in VALID_MODES:
-            logger.warning("未知 mode=%r，回退为 smart", self.data.get("mode"))
+            logger.warning("未识别的模式，回退为 smart")
             self.data["mode"] = "smart"
         if not isinstance(self.data.get("custom_vocabulary"), list):
             self.data["custom_vocabulary"] = []
 
         return self.data
 
+    def _write_config(self, content: str) -> None:
+        if self.load_error:
+            raise ValueError(self.load_error)
+        encoded = content.encode("utf-8")
+        temp = None
+        try:
+            with NamedTemporaryFile(dir=self.config_path.parent, prefix=".voicetype-", delete=False) as f:
+                temp = Path(f.name)
+                f.write(encoded)
+            if self.config_path.exists() and sha256(self.config_path.read_bytes()).digest() != self._loaded_digest:
+                raise ValueError("配置文件已在外部更改，请先从托盘重新加载配置。")
+            os.replace(temp, self.config_path)
+            self._loaded_digest = sha256(encoded).digest()
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+
     def save(self) -> None:
-        """将当前内存配置写回 config.yaml（仅修改顶层常用字段时尽量保留清晰格式）。"""
+        """写入成功后才替换原件，不覆盖尚未加载的外部修改。"""
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.config_path.with_suffix(".yaml.tmp")
-        with tmp_path.open("w", encoding="utf-8") as f:
-            yaml.safe_dump(
-                self.data,
-                f,
-                allow_unicode=True,
-                sort_keys=False,
-                default_flow_style=False,
-            )
-        os.replace(tmp_path, self.config_path)
+        self._write_config(yaml.safe_dump(self.data, allow_unicode=True, sort_keys=False, default_flow_style=False))
 
     def update_top_level_field(self, key: str, value: Any) -> None:
-        """更新顶层字段并持久化；尽量以正则就地更新以保留 config.yaml 中的注释。"""
-        self.data[key] = value
-        if self.config_path.exists():
-            try:
-                content = self.config_path.read_text(encoding="utf-8")
-                formatted = yaml.safe_dump(value, allow_unicode=True).strip()
-                if formatted.endswith("\n..."):
-                    formatted = formatted[:-4].strip()
-                pattern = re.compile(rf"^({re.escape(key)}\s*:\s*).*$", re.MULTILINE)
-                if pattern.search(content):
-                    new_content = pattern.sub(rf"\g<1>{formatted}", content, count=1)
-                    tmp_path = self.config_path.with_suffix(".yaml.tmp")
-                    tmp_path.write_text(new_content, encoding="utf-8")
-                    os.replace(tmp_path, self.config_path)
-                    return
-            except Exception as exc:
-                logger.warning("就地更新配置注释保留失败，回退为整文件保存: %s", exc)
-        self.save()
+        """托盘修改模式和平台时尽量保留原有注释和排版。"""
+        if self.config_path.exists() and isinstance(value, str):
+            content = self.config_path.read_text(encoding="utf-8")
+            formatted = yaml.safe_dump(value, allow_unicode=True).strip().removesuffix("\n...").strip()
+            pattern = re.compile(rf"^({re.escape(key)}[ \t]*:[ \t]*)[^#\r\n]*?([ \t]*(?:#.*)?)$", re.MULTILINE)
+            if pattern.search(content):
+                updated = pattern.sub(lambda m: m[1] + formatted + m[2], content, count=1)
+                self._write_config(updated)
+                self.data[key] = value
+                return
+        before = self.data
+        self.data = {**before, key: value}
+        try:
+            self.save()
+        except Exception:
+            self.data = before
+            raise
 
     @property
     def provider(self) -> str:
@@ -292,7 +374,15 @@ class ConfigManager:
     def get_provider_config(self, provider_name: str | None = None) -> dict[str, Any]:
         name = provider_name or self.provider
         providers = self.data.get("providers", {})
-        return copy.deepcopy(providers.get(name, {}))
+        value = providers.get(name, {})
+        return copy.deepcopy(value) if isinstance(value, dict) else {}
+
+    def provider_labels(self) -> dict[str, str]:
+        profiles = custom_profiles(self.data.get("providers", {}))
+        return {**BUILTINS, **{k: str(v.get("name") or "自定义供应商")[:40] for k, v in profiles.items()}}
+
+    def resolve_api_key(self, configured: str | None, names: tuple[str, ...]) -> str:
+        return resolve_secret(configured, names, self._file_values)
 
     def get_api_key(self, provider_name: str | None = None) -> str:
         name = provider_name or self.provider
@@ -302,4 +392,5 @@ class ConfigManager:
             "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
             "deepseek": ("DEEPSEEK_API_KEY",),
         }
-        return resolve_secret(cfg.get("api_key"), env_map.get(name, ()))
+        value = cfg.get("api_key")
+        return self.resolve_api_key(value if isinstance(value, str) else None, env_map.get(name, ()))

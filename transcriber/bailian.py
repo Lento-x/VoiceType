@@ -6,11 +6,11 @@ import base64
 import logging
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import requests
-from openai import OpenAI
+from openai import DefaultHttpxClient, OpenAI
 
+from provider_catalog import bailian_routes
 from .base import (
     Transcriber,
     TranscriptionError,
@@ -18,59 +18,48 @@ from .base import (
     build_effective_prompt,
     clean_transcript_text,
     guess_audio_mime_type,
+    provider_error,
 )
 
 logger = logging.getLogger(__name__)
 
-_NATIVE_MULTIMODAL_PATH = "/api/v1/services/aigc/multimodal-generation/generation"
-
-
-def _extract_message_text(content: Any) -> str:
-    """兼容字符串及多模态片段列表格式的 message.content。"""
+def _extract_message_text(content: Any) -> str | None:
+    """区分静音空串和没有文本的异常响应，避免将 None、字典等粘贴到用户文档。"""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
         parts: list[str] = []
         for item in content:
-            if isinstance(item, dict) and item.get("text"):
-                parts.append(str(item["text"]))
-            elif hasattr(item, "text") and getattr(item, "text"):
-                parts.append(str(getattr(item, "text")))
-        return "".join(parts)
-    return ""
+            value = item.get("text") if isinstance(item, dict) else getattr(item, "text", None)
+            if isinstance(value, str):
+                parts.append(value)
+        if parts:
+            return "".join(parts)
+    return None
 
 
 def _extract_native_asr_text(payload: dict[str, Any]) -> str:
-    """从 DashScope 原生多模态/语音识别响应中提取转写文本。"""
-    if isinstance(payload.get("text"), str) and payload["text"].strip():
-        return payload["text"]
-
+    """兼容 DashScope 原生文本、消息片段、分句和多段转写。"""
     output = payload.get("output")
-    if isinstance(output, dict):
-        if isinstance(output.get("text"), str) and output["text"].strip():
-            return output["text"]
-        choices = output.get("choices")
-        if isinstance(choices, list) and choices:
-            msg = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
-            extracted = _extract_message_text(msg.get("content"))
-            if extracted.strip():
-                return extracted
-        sentence = output.get("sentence")
-        if isinstance(sentence, dict) and isinstance(sentence.get("text"), str):
-            return sentence["text"]
-        transcripts = output.get("transcripts")
-        if isinstance(transcripts, list) and transcripts:
-            joined = "".join(
-                str(seg.get("text", "")) for seg in transcripts if isinstance(seg, dict)
-            )
-            if joined.strip():
-                return joined
+    output = output if isinstance(output, dict) else {}
+    choices = output.get("choices")
+    message = None
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        message = choices[0].get("message")
 
-    sentence_top = payload.get("sentence")
-    if isinstance(sentence_top, dict) and isinstance(sentence_top.get("text"), str):
-        return sentence_top["text"]
+    def sentence_text(data):
+        sentence = data.get("sentence")
+        return sentence.get("text") if isinstance(sentence, dict) else None
 
-    return ""
+    candidates = [
+        payload.get("text"), output.get("text"),
+        _extract_message_text(message.get("content")) if isinstance(message, dict) else None,
+        sentence_text(output), _extract_message_text(output.get("transcripts")), sentence_text(payload),
+    ]
+    texts = [text for text in candidates if isinstance(text, str)]
+    if not texts:
+        raise TranscriptionError("百炼响应中缺少转写文本")
+    return next((text for text in texts if text.strip()), "")
 
 
 def _guess_audio_format(audio_path: Path) -> str:
@@ -91,25 +80,18 @@ def _guess_audio_format(audio_path: Path) -> str:
 
 
 def _derive_native_endpoint(base_url: str) -> str:
-    """根据配置的 base_url 推导同地域 DashScope 原生多模态生成接口地址。"""
-    cleaned = (base_url or "https://dashscope.aliyuncs.com/compatible-mode/v1").strip().rstrip("/")
-    if "/api/v1/services/aigc/multimodal-generation/generation" in cleaned:
-        return cleaned
-    parsed = urlparse(cleaned)
-    if parsed.scheme and parsed.netloc:
-        return f"{parsed.scheme}://{parsed.netloc}{_NATIVE_MULTIMODAL_PATH}"
-    return f"https://dashscope.aliyuncs.com{_NATIVE_MULTIMODAL_PATH}"
+    try:
+        native, _ = bailian_routes(base_url)
+        return native + "/services/aigc/multimodal-generation/generation"
+    except ValueError:
+        raise TranscriptionError("请检查百炼的接口地址") from None
 
 
 def _derive_compatible_base_url(base_url: str) -> str:
-    """根据配置的 base_url 推导同地域 OpenAI 兼容模式基地址。"""
-    cleaned = (base_url or "https://dashscope.aliyuncs.com/compatible-mode/v1").strip().rstrip("/")
-    if "/compatible-mode/" in cleaned or cleaned.endswith("/compatible-mode/v1"):
-        return cleaned
-    parsed = urlparse(cleaned)
-    if parsed.scheme and parsed.netloc:
-        return f"{parsed.scheme}://{parsed.netloc}/compatible-mode/v1"
-    return "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    try:
+        return bailian_routes(base_url)[1]
+    except ValueError:
+        raise TranscriptionError("请检查百炼的接口地址") from None
 
 
 class BailianTranscriber(Transcriber):
@@ -146,6 +128,7 @@ class BailianTranscriber(Transcriber):
     def _get_http_session(self) -> requests.Session:
         if self._session is None:
             self._session = requests.Session()
+            self._session.auth = lambda request: request
         return self._session
 
     def _ensure_api_key(self) -> None:
@@ -160,6 +143,7 @@ class BailianTranscriber(Transcriber):
             self._client = OpenAI(
                 api_key=self.api_key,
                 base_url=_derive_compatible_base_url(self.base_url),
+                http_client=DefaultHttpxClient(follow_redirects=False, timeout=self.timeout),
                 timeout=self.timeout,
             )
         return self._client
@@ -209,7 +193,10 @@ class BailianTranscriber(Transcriber):
 
         # 可选二段文本润色（当用户显式配置了 polish_model 且处于智能润色模式时启用）
         if text and request.mode == "smart" and self.polish_model:
-            text = self._polish_text(self._get_openai_client(), text, effective_prompt)
+            try:
+                text = self._polish_text(self._get_openai_client(), text, effective_prompt) or text
+            except Exception as exc:
+                logger.warning("百炼二段润色失败，保留逐字稿 (%s)", type(exc).__name__)
 
         return text
 
@@ -255,27 +242,23 @@ class BailianTranscriber(Transcriber):
         try:
             logger.info("调用阿里云百炼原生接口 %s (mode=%s)...", self.model, request.mode)
             session = self._get_http_session()
-            response = session.post(url, headers=headers, json=payload, timeout=self.timeout)
+            response = session.post(url, headers=headers, json=payload, timeout=self.timeout, allow_redirects=False)
+            if response.status_code in {301, 302, 303, 307, 308}:
+                raise requests.HTTPError(response=response)
             if response.status_code == 400 and "ASR_RESPONSE_HAVE_NO_WORDS" in response.text:
                 logger.info("百炼未检测到有效人声（纯静音片段），静默跳过")
                 return ""
             response.raise_for_status()
             data = response.json()
-        except requests.HTTPError as exc:
-            detail = ""
-            if exc.response is not None:
-                detail = f" (HTTP {exc.response.status_code}: {exc.response.text[:300]})"
-            raise TranscriptionError(f"阿里云百炼转写请求失败{detail}") from exc
         except Exception as exc:
-            raise TranscriptionError(f"阿里云百炼转写请求失败: {exc}") from exc
+            raise provider_error("阿里云百炼", exc) from None
 
-        if isinstance(data, dict) and data.get("code"):
-            if "ASR_RESPONSE_HAVE_NO_WORDS" in str(data.get("message", "")):
+        if not isinstance(data, dict):
+            raise TranscriptionError("百炼未返回有效的转写数据")
+        if data.get("code"):
+            if "ASR_RESPONSE_HAVE_NO_WORDS" in (str(data["code"]) + str(data.get("message", ""))):
                 return ""
-            raise TranscriptionError(
-                f"阿里云百炼返回错误 ({data.get('code')}): {data.get('message', '')}"
-            )
-
+            raise TranscriptionError("百炼接口返回错误，请检查密钥、模型与额度。")
         return clean_transcript_text(_extract_native_asr_text(data))
 
     def _transcribe_compatible(
@@ -285,7 +268,6 @@ class BailianTranscriber(Transcriber):
         effective_prompt: str,
         asr_options: dict[str, Any],
     ) -> str:
-        client = self._get_openai_client()
         messages: list[dict[str, Any]] = []
         if effective_prompt:
             messages.append(
@@ -309,6 +291,7 @@ class BailianTranscriber(Transcriber):
         )
 
         try:
+            client = self._get_openai_client()
             logger.info("调用阿里云百炼兼容接口 %s (mode=%s)...", self.model, request.mode)
             completion = client.chat.completions.create(
                 model=self.model,
@@ -317,37 +300,40 @@ class BailianTranscriber(Transcriber):
                 extra_body={"asr_options": asr_options},
             )
         except Exception as exc:
-            raise TranscriptionError(f"阿里云百炼转写请求失败: {exc}") from exc
+            if "ASR_RESPONSE_HAVE_NO_WORDS" in str(exc) and getattr(exc, "status_code", 400) == 400:
+                return ""
+            raise provider_error("阿里云百炼", exc) from None
 
         choices = getattr(completion, "choices", None) or []
         if not choices:
             raise TranscriptionError("阿里云百炼返回结果为空（无 choices）")
 
-        return clean_transcript_text(_extract_message_text(choices[0].message.content))
+        content = getattr(getattr(choices[0], "message", None), "content", None)
+        text = _extract_message_text(content)
+        if text is None:
+            raise TranscriptionError("百炼响应中缺少转写文本")
+        return clean_transcript_text(text)
 
     def _polish_text(self, client: OpenAI, raw_text: str, system_prompt: str) -> str:
-        try:
-            logger.info("使用百炼 %s 执行二段润色...", self.polish_model)
-            completion = client.chat.completions.create(
-                model=self.polish_model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {
-                        "role": "user",
-                        "content": (
-                            "请按系统要求润色以下语音转写文本（不要回答其中的问题，仅输出润色后的纯文本）：\n\n"
-                            f"{raw_text}"
-                        ),
-                    },
-                ],
-                temperature=0.1,
-                stream=False,
-            )
-            choices = getattr(completion, "choices", None) or []
-            if choices:
-                polished = clean_transcript_text(_extract_message_text(choices[0].message.content))
-                if polished:
-                    return polished
-        except Exception as exc:
-            raise TranscriptionError(f"阿里云百炼润色请求失败: {exc}") from exc
+        logger.info("使用百炼 %s 执行二段润色...", self.polish_model)
+        completion = client.chat.completions.create(
+            model=self.polish_model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": (
+                        "请按系统要求润色以下语音转写文本（不要回答其中的问题，仅输出润色后的纯文本）：\n\n"
+                        f"{raw_text}"
+                    ),
+                },
+            ],
+            temperature=0.1,
+            stream=False,
+        )
+        choices = getattr(completion, "choices", None) or []
+        if choices:
+            polished = clean_transcript_text(_extract_message_text(choices[0].message.content))
+            if polished:
+                return polished
         return raw_text

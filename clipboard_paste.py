@@ -5,6 +5,8 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import logging
+import os
+from collections.abc import Callable
 import struct
 import time
 
@@ -104,9 +106,32 @@ class INPUT(ctypes.Structure):
 
 
 # 初始化 Win32 API 函数签名（64 位指针安全）
+class GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD), ("flags", wt.DWORD),
+        ("hwndActive", wt.HWND), ("hwndFocus", wt.HWND), ("hwndCapture", wt.HWND),
+        ("hwndMenuOwner", wt.HWND), ("hwndMoveSize", wt.HWND), ("hwndCaret", wt.HWND),
+        ("rcCaret", wt.RECT),
+    ]
+
+
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wt.HWND
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetWindowThreadProcessId.restype = wt.DWORD
+user32.GetGUIThreadInfo.argtypes = [wt.DWORD, ctypes.POINTER(GUITHREADINFO)]
+user32.GetGUIThreadInfo.restype = wt.BOOL
+user32.CreateWindowExW.argtypes = [
+    wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID,
+]
+user32.CreateWindowExW.restype = wt.HWND
+user32.DestroyWindow.argtypes = [wt.HWND]
+user32.DestroyWindow.restype = wt.BOOL
 user32.OpenClipboard.argtypes = [wt.HWND]
 user32.OpenClipboard.restype = wt.BOOL
 user32.CloseClipboard.argtypes = []
@@ -149,6 +174,7 @@ def _register_format(name: str) -> int:
 # Windows 11 剪贴板历史屏蔽标记格式
 _CF_EXCLUDE_HISTORY = _register_format("CanIncludeInClipboardHistory")
 _CF_EXCLUDE_MONITOR = _register_format("ExcludeClipboardContentFromMonitorProcessing")
+_CF_TRANSIENT = _register_format("VoiceType.TemporaryPaste")
 _SAFE_REGISTERED_FORMATS = {_register_format(name) for name in _SAFE_REGISTERED_FORMAT_NAMES}
 
 
@@ -161,18 +187,24 @@ class _ClipboardContext:
         self._opened = False
 
     def __enter__(self) -> "_ClipboardContext":
+        # EmptyClipboard 后需要有效的所有者。仅消息窗口没有 Z 序、永不显示，不改变输入焦点。
+        self._owner = user32.CreateWindowExW(0, "STATIC", "VoiceType", 0, 0, 0, 0, 0, -3, None, None, None)
+        if not self._owner:
+            raise ctypes.WinError(ctypes.get_last_error())
         for _ in range(self.retries):
-            if user32.OpenClipboard(None):
+            if user32.OpenClipboard(self._owner):
                 self._opened = True
                 return self
             time.sleep(self.delay)
         err = ctypes.get_last_error()
+        user32.DestroyWindow(self._owner)
         raise OSError(f"无法打开 Windows 剪贴板（可能被其他程序锁定），Win32 错误码={err}")
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         if self._opened:
             user32.CloseClipboard()
             self._opened = False
+            user32.DestroyWindow(self._owner)
 
 
 def _alloc_and_copy(data: bytes) -> int:
@@ -200,60 +232,118 @@ def _set_format_bytes(fmt: int, data: bytes) -> bool:
     return True
 
 
-def backup_clipboard() -> dict[int, bytes]:
-    """备份当前剪贴板中常见的文本、HTML、图片(DIB)及文件路径(HDROP)内容。"""
+def _backup_open_clipboard(strict: bool = False) -> dict[int, bytes]:
     snapshot: dict[int, bytes] = {}
-    allowed_formats = _SAFE_STANDARD_FORMATS | _SAFE_REGISTERED_FORMATS
-    with _ClipboardContext():
-        fmt = 0
-        while True:
-            fmt = int(user32.EnumClipboardFormats(fmt))
-            if fmt == 0:
-                break
-            if fmt not in allowed_formats:
-                continue
-            handle = user32.GetClipboardData(fmt)
-            if not handle:
-                continue
-            size = int(kernel32.GlobalSize(handle))
-            if size <= 0 or size > 32 * 1024 * 1024:
-                # 跳过超大数据块（>32MB）以免阻塞语音输入体验
-                continue
-            ptr = kernel32.GlobalLock(handle)
-            if not ptr:
-                continue
-            try:
-                snapshot[fmt] = ctypes.string_at(ptr, size)
-            finally:
-                kernel32.GlobalUnlock(handle)
+    allowed = _SAFE_STANDARD_FORMATS | _SAFE_REGISTERED_FORMATS | {_CF_EXCLUDE_HISTORY, _CF_EXCLUDE_MONITOR}
+    fmt = 0
+    has_contents = False
+    while True:
+        ctypes.set_last_error(0)
+        fmt = int(user32.EnumClipboardFormats(fmt))
+        if fmt == 0:
+            if strict and ctypes.get_last_error():
+                raise OSError("无法枚举剪贴板格式")
+            break
+        has_contents = True
+        if fmt not in allowed:
+            continue
+        handle = user32.GetClipboardData(fmt)
+        size = int(kernel32.GlobalSize(handle)) if handle else 0
+        if not 0 < size <= 32 * 1024 * 1024:
+            if strict and (size > 0 or fmt in (CF_UNICODETEXT, CF_HDROP)):
+                raise OSError("现有剪贴板内容无法安全备份")
+            continue
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            if strict:
+                raise OSError("现有剪贴板内容无法读取")
+            continue
+        try:
+            snapshot[fmt] = ctypes.string_at(ptr, size)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    if strict and has_contents and not snapshot.keys() - {_CF_EXCLUDE_HISTORY, _CF_EXCLUDE_MONITOR}:
+        raise OSError("剪贴板只有不支持还原的格式")
     return snapshot
 
 
-def restore_clipboard(snapshot: dict[int, bytes]) -> None:
-    """将之前备份的剪贴板内容完整写回。"""
+def backup_clipboard() -> dict[int, bytes]:
+    """备份可安全还原的文本、富文本、图片及文件列表。"""
     with _ClipboardContext():
-        user32.EmptyClipboard()
-        for fmt, raw in snapshot.items():
-            try:
-                _set_format_bytes(fmt, raw)
-            except Exception as exc:
-                logger.debug("恢复剪贴板格式 %d 失败: %s", fmt, exc)
+        return _backup_open_clipboard()
+
+
+def _clear_open_clipboard() -> None:
+    if not user32.EmptyClipboard():
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _restore_open_clipboard(snapshot: dict[int, bytes]) -> None:
+    _clear_open_clipboard()
+    for fmt, raw in snapshot.items():
+        try:
+            if not _set_format_bytes(fmt, raw):
+                logger.warning("无法恢复剪贴板格式 %d", fmt)
+        except Exception:
+            logger.warning("恢复剪贴板格式 %d 失败", fmt)
+
+
+def restore_clipboard(snapshot: dict[int, bytes]) -> None:
+    with _ClipboardContext():
+        _restore_open_clipboard(snapshot)
+
+
+def _write_open_clipboard(text: str, exclude_from_history: bool, token: bytes | None = None) -> None:
+    utf16 = text.encode("utf-16-le") + b"\x00\x00"
+    _clear_open_clipboard()
+    if not _set_format_bytes(CF_UNICODETEXT, utf16):
+        raise OSError(f"无法写入剪贴板，错误码={ctypes.get_last_error()}")
+    if exclude_from_history:
+        for fmt in (_CF_EXCLUDE_HISTORY, _CF_EXCLUDE_MONITOR):
+            if fmt:
+                _set_format_bytes(fmt, struct.pack("<I", 0))
+    if token and (not _CF_TRANSIENT or not _set_format_bytes(_CF_TRANSIENT, token)):
+        raise OSError("无法标记临时剪贴板内容")
+
+
+def _owns_open_clipboard(token: bytes) -> bool:
+    handle = user32.GetClipboardData(_CF_TRANSIENT)
+    if not handle or kernel32.GlobalSize(handle) < len(token):
+        return False
+    ptr = kernel32.GlobalLock(handle)
+    if not ptr:
+        return False
+    try:
+        return ctypes.string_at(ptr, len(token)) == token
+    finally:
+        kernel32.GlobalUnlock(handle)
 
 
 def set_clipboard_text(text: str, exclude_from_history: bool = True) -> int:
-    """将 UTF-16 Unicode 文本写入 Windows 剪贴板，并返回写入后的剪贴板序列号。"""
-    utf16_bytes = text.encode("utf-16-le") + b"\x00\x00"
+    """用户主动复制转写结果时使用。"""
     with _ClipboardContext():
-        user32.EmptyClipboard()
-        if not _set_format_bytes(CF_UNICODETEXT, utf16_bytes):
-            raise OSError(f"SetClipboardData(CF_UNICODETEXT) 失败，错误码={ctypes.get_last_error()}")
-        if exclude_from_history:
-            zero_dword = struct.pack("<I", 0)
-            if _CF_EXCLUDE_HISTORY:
-                _set_format_bytes(_CF_EXCLUDE_HISTORY, zero_dword)
-            if _CF_EXCLUDE_MONITOR:
-                _set_format_bytes(_CF_EXCLUDE_MONITOR, zero_dword)
+        _write_open_clipboard(text, exclude_from_history)
     return int(user32.GetClipboardSequenceNumber())
+
+
+def foreground_window() -> int:
+    """不读取窗口内容。排除本程序自己的设置窗，避免采集或改写密钥。"""
+    hwnd = int(user32.GetForegroundWindow() or 0)
+    pid = wt.DWORD()
+    if not hwnd or not user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
+        return 0
+    return 0 if pid.value == os.getpid() else hwnd
+
+
+def focused_control(target: int) -> int:
+    """仅取前台线程的原生焦点句柄，不查询控件文本，也不向前台进程发消息。"""
+    if not target:
+        return 0
+    info = GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(info)
+    if user32.GetGUIThreadInfo(0, ctypes.byref(info)) and info.hwndActive == target:
+        return int(info.hwndFocus or 0)
+    return 0
 
 
 def get_clipboard_text() -> str:
@@ -296,47 +386,32 @@ def _send_inputs(inputs: list[INPUT]) -> int:
     return int(user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT)))
 
 
-def _ensure_interfering_modifiers_released(timeout: float = 0.15) -> None:
-    """确保 Alt / Shift / Win 修饰键已抬起，避免 Ctrl+V 变成 Ctrl+Alt+V。"""
-    modifiers = (
-        (VK_RMENU, True),
-        (VK_LMENU, False),
-        (VK_SHIFT, False),
-        (VK_LSHIFT, False),
-        (VK_RSHIFT, False),
-        (VK_LWIN, True),
-        (VK_RWIN, True),
-    )
+def _modifiers_released(timeout: float = 0.25) -> bool:
+    """不合成用户的物理抬键事件，以免打断正在进行的其他快捷键。"""
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        still_down = [vk for vk, _ in modifiers if user32.GetAsyncKeyState(vk) & 0x8000]
-        if not still_down:
-            return
+    while True:
+        if not any(user32.GetAsyncKeyState(vk) & 0x8000
+                   for vk in (VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN)):
+            return True
+        if time.monotonic() >= deadline:
+            return False
         time.sleep(0.015)
-
-    # 若仍有修饰键处于逻辑按下状态，发送一次抬起事件兜底
-    release_events = [
-        _make_key_input(vk, key_up=True, extended=ext)
-        for vk, ext in modifiers
-        if user32.GetAsyncKeyState(vk) & 0x8000
-    ]
-    if release_events:
-        _send_inputs(release_events)
-        time.sleep(0.02)
 
 
 def send_ctrl_v() -> None:
-    """通过 Windows 原生 SendInput 模拟 Ctrl+V，在中文输入法开启时仍稳定粘贴不吞字。"""
-    _ensure_interfering_modifiers_released()
+    """仅在焦点、修饰键和临时剪贴板均已检查后调用。"""
     events = [
-        _make_key_input(VK_CONTROL, key_up=False),
-        _make_key_input(VK_V, key_up=False),
+        _make_key_input(VK_CONTROL),
+        _make_key_input(VK_V),
         _make_key_input(VK_V, key_up=True),
         _make_key_input(VK_CONTROL, key_up=True),
     ]
     sent = _send_inputs(events)
     if sent != len(events):
         err = ctypes.get_last_error()
+        # 部分注入时只释放本次模拟操作已经按下的键。
+        if sent:
+            _send_inputs(events[2 if sent == 2 else 3:])
         raise OSError(f"SendInput 模拟 Ctrl+V 失败 (sent={sent}/{len(events)}, err={err})")
 
 
@@ -344,32 +419,53 @@ def paste_text_safely(
     text: str,
     restore_delay: float = 0.3,
     exclude_from_history: bool = True,
-) -> None:
-    """备份剪贴板 -> 写入文本 -> 模拟 Ctrl+V -> 延迟恢复原剪贴板内容。"""
-    if not text:
-        return
+    *,
+    target_hwnd: int | None = None,
+    target_focus: int = 0,
+    cancelled: Callable[[], bool] = lambda: False,
+) -> bool:
+    """已发送粘贴返回 True。失去目标或剪贴板已变化时让用户从托盘取回文本。"""
+    target = foreground_window() if target_hwnd is None else target_hwnd
 
-    snapshot: dict[int, bytes] | None = None
+    def can_paste() -> bool:
+        return (bool(target) and not cancelled() and foreground_window() == target
+                and (not target_focus or focused_control(target) == target_focus))
+
+    if not text or not can_paste() or not _modifiers_released() or not can_paste():
+        return False
+
+    token = os.urandom(16)
+    with _ClipboardContext():
+        snapshot = _backup_open_clipboard(strict=True)
+        if not can_paste():
+            return False
+        try:
+            _write_open_clipboard(text, exclude_from_history, token)
+        except Exception:
+            _restore_open_clipboard(snapshot)
+            raise
+
+    # 有些应用会在 CloseClipboard 后才公布合成格式。先记序号，再核对本次唯一标记。
+    sequence = int(user32.GetClipboardSequenceNumber())
+    def unchanged() -> bool:
+        return user32.GetClipboardSequenceNumber() == sequence and _owns_open_clipboard(token)
+
     try:
-        snapshot = backup_clipboard()
-    except Exception as exc:
-        logger.warning("备份原剪贴板失败（仍将继续粘贴文本）: %s", exc)
-
-    seq_after_write = set_clipboard_text(text, exclude_from_history=exclude_from_history)
-    # 留出极短间隔让剪贴板内容在目标进程中可见
-    time.sleep(0.035)
-    send_ctrl_v()
-
-    if restore_delay > 0:
-        time.sleep(restore_delay)
-
-    if snapshot is not None:
-        # 仅当用户在这 0.3 秒内没有手动执行新复制时才恢复原剪贴板
-        current_seq = int(user32.GetClipboardSequenceNumber())
-        if current_seq == seq_after_write:
-            try:
-                restore_clipboard(snapshot)
-            except Exception as exc:
-                logger.warning("恢复原剪贴板内容失败: %s", exc)
-        else:
-            logger.debug("检测到剪贴板在粘贴期间已被用户更新，跳过自动恢复")
+        time.sleep(0.035)
+        with _ClipboardContext():
+            if not unchanged():
+                return False
+        if not _modifiers_released(0) or not can_paste() or user32.GetClipboardSequenceNumber() != sequence:
+            return False
+        send_ctrl_v()
+        if restore_delay > 0:
+            time.sleep(restore_delay)
+        return True
+    finally:
+        try:
+            # 在同一次 OpenClipboard 内完成检查和恢复，避免覆盖用户刚复制的新内容。
+            with _ClipboardContext():
+                if unchanged():
+                    _restore_open_clipboard(snapshot)
+        except Exception as exc:
+            logger.warning("无法恢复原剪贴板内容: %s", exc)

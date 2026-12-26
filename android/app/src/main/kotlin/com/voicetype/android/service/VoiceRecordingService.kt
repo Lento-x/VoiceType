@@ -2,8 +2,6 @@ package com.voicetype.android.service
 
 import android.Manifest
 import android.app.AlarmManager
-import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -14,21 +12,17 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
-import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import com.voicetype.android.MainActivity
+import com.voicetype.android.data.SettingsRepository
 import com.voicetype.android.util.AccessibilityAutoHealer
 import com.voicetype.android.util.AppDiagnostics
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 极简静默前台常驻保活服务（specialUse | microphone）：
- * - 仅在 MainActivity 处于前台时启动或升级（100% 符合 Android 14/15 while-in-use 规则）：
- *   1. 若已授予麦克风权限，同时声明 SPECIAL_USE | MICROPHONE，确保切到 QQ/微信等后台应用时
- *      AudioRecord 仍能正常拾音（不被 Android 14/15 静音），且未录音时不亮隐私绿点；
- *   2. 若尚未授麦克风或系统拒绝 MICROPHONE 类型，立即自动降级为 SPECIAL_USE，确保 startForeground()
- *      必然成功，100% 杜绝 ForegroundServiceDidNotStartInTimeException 崩溃导致无障碍关闭。
- * - 录音开始/结束期间绝不再后台启停前台服务，只用 NotificationManager.notify 静默更新通知文案。
+ * - 由可见的 Activity 请求启动或升级。系统重新投递服务时再次核对用户总开关。
+ * - Android 14 及以上优先使用 SPECIAL_USE | MICROPHONE，未授权或系统拒绝拾音时回退至 SPECIAL_USE。
+ * - 录音开始和结束只更新现有通知，避免从后台重新请求麦克风前台服务。
  */
 class VoiceRecordingService : Service() {
 
@@ -40,7 +34,8 @@ class VoiceRecordingService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP_ALL) {
+        // 旧的 START_STICKY 或划卡重启闹钟可能在用户关掉总开关后才送达。
+        if (intent?.action == ACTION_STOP_ALL || !SettingsRepository.getInstance(this).current.masterEnabled) {
             isRunningFlag.set(false)
             micTypeActiveFlag.set(false)
             try {
@@ -51,7 +46,7 @@ class VoiceRecordingService : Service() {
             return START_NOT_STICKY
         }
 
-        val text = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: AccessibilityAutoHealer.DEFAULT_IDLE_TEXT
+        val text = if (isRunningFlag.get()) statusText else intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: DEFAULT_IDLE_TEXT
         val hasMicPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         try {
@@ -67,7 +62,7 @@ class VoiceRecordingService : Service() {
                         )
                         micTypeActiveFlag.set(true)
                     } catch (se: SecurityException) {
-                        AppDiagnostics.log("麦克风 FGS 降级为保活模式: ${se.message}")
+                        AppDiagnostics.log("系统暂不允许后台拾音，已保留常驻通知")
                         startForeground(
                             AccessibilityAutoHealer.NOTIFICATION_ID,
                             notification,
@@ -98,13 +93,18 @@ class VoiceRecordingService : Service() {
             AccessibilityAutoHealer.ensureAccessibilityEnabledIfPermitted(applicationContext, forceNow = true)
         } catch (t: Throwable) {
             AppDiagnostics.logError("KeepAliveFGS", t)
+            // 系统连 specialUse 都拒绝时不能留下尚未前台化的启动请求。
+            if (!isRunningFlag.get()) {
+                stopSelfResult(startId)
+                return START_NOT_STICKY
+            }
         }
         return START_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         // 当用户退回桌面或划掉任务卡片时，保持后台常驻引擎与无障碍探针不断连
-        if (isRunningFlag.get()) {
+        if (isRunningFlag.get() && SettingsRepository.getInstance(this).current.masterEnabled) {
             try {
                 val restartIntent = Intent(applicationContext, VoiceRecordingService::class.java).apply {
                     action = ACTION_KEEP_ALIVE
@@ -134,13 +134,16 @@ class VoiceRecordingService : Service() {
         private const val ACTION_KEEP_ALIVE = "com.voicetype.android.action.KEEP_ALIVE"
         private const val ACTION_STOP_ALL = "com.voicetype.android.action.STOP_ALL"
         private const val EXTRA_STATUS_TEXT = "status_text"
-        private const val DEFAULT_IDLE_TEXT = "语音输入常驻待命中（点进任意输入框即用）"
+        private const val DEFAULT_IDLE_TEXT = AccessibilityAutoHealer.DEFAULT_IDLE_TEXT
+        @Volatile var statusText: String = DEFAULT_IDLE_TEXT
+            private set
 
         private val isRunningFlag = AtomicBoolean(false)
         private val micTypeActiveFlag = AtomicBoolean(false)
 
         /** 仅从前台 Activity 调用启动或升级常驻保活，绝不在后台调用 startForegroundService。 */
         fun startKeepAliveFromForeground(context: Context) {
+            if (!SettingsRepository.getInstance(context).current.masterEnabled) return
             val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
             if (isRunningFlag.get() && (!hasMic || micTypeActiveFlag.get())) return
@@ -150,7 +153,7 @@ class VoiceRecordingService : Service() {
             }
             try {
                 ContextCompat.startForegroundService(context.applicationContext, intent)
-                AppDiagnostics.log(if (hasMic) "已启动常驻保活与后台拾音服务" else "已启动常驻保活前台服务")
+                AppDiagnostics.log(if (hasMic) "已请求常驻和后台拾音服务" else "已请求常驻服务")
             } catch (t: Throwable) {
                 AppDiagnostics.logError("startKeepAliveFromForeground", t)
             }
@@ -161,6 +164,8 @@ class VoiceRecordingService : Service() {
             context: Context,
             statusText: String = AccessibilityAutoHealer.DEFAULT_IDLE_TEXT,
         ) {
+            if (!SettingsRepository.getInstance(context).current.masterEnabled) return
+            this.statusText = statusText
             if (!isRunningFlag.get() && !VoiceTypeAccessibilityService.isConnected.value) return
             try {
                 val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -171,7 +176,9 @@ class VoiceRecordingService : Service() {
         }
 
         fun stopAll(context: Context) {
+            statusText = DEFAULT_IDLE_TEXT
             isRunningFlag.set(false)
+            micTypeActiveFlag.set(false)
             try {
                 context.stopService(Intent(context.applicationContext, VoiceRecordingService::class.java))
             } catch (_: Throwable) {

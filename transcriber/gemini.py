@@ -8,6 +8,8 @@ from typing import Any
 
 from google import genai
 
+from provider_catalog import BASE_URLS, normalized_base
+
 from .base import (
     Transcriber,
     TranscriptionError,
@@ -15,6 +17,7 @@ from .base import (
     build_effective_prompt,
     clean_transcript_text,
     guess_audio_mime_type,
+    provider_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -39,10 +42,12 @@ class GeminiTranscriber(Transcriber):
         api_key: str,
         model: str = "gemini-helium",
         timeout: float = 60.0,
+        base_url: str = "",
     ) -> None:
         self.api_key = (api_key or "").strip()
         self.model = (model or "gemini-helium").strip()
         self.timeout = float(timeout)
+        self.base_url = normalized_base("gemini", base_url)
         self._client: genai.Client | None = None
         self._beta_client: genai.Client | None = None
 
@@ -52,18 +57,21 @@ class GeminiTranscriber(Transcriber):
                 "未配置 Google Gemini API Key，请在 .env 中设置 GEMINI_API_KEY 或在 config.yaml 中填写。"
             )
         timeout_ms = max(1000, int(self.timeout * 1000))
+        options = {"timeout": timeout_ms, "client_args": {"follow_redirects": False}}
+        if self.base_url != BASE_URLS["gemini"]:
+            options["base_url"] = self.base_url
         if use_v1beta:
             if self._beta_client is None:
                 self._beta_client = genai.Client(
                     api_key=self.api_key,
-                    http_options={"api_version": "v1beta", "timeout": timeout_ms},
+                    http_options={**options, "api_version": "v1beta"},
                 )
             return self._beta_client
 
         if self._client is None:
             self._client = genai.Client(
                 api_key=self.api_key,
-                http_options={"timeout": timeout_ms},
+                http_options=options,
             )
         return self._client
 
@@ -120,11 +128,14 @@ class GeminiTranscriber(Transcriber):
                 ],
                 store=False,
             )
-            return clean_transcript_text(getattr(interaction, "output_text", ""))
+            result = getattr(interaction, "output_text", None)
+            if not isinstance(result, str):
+                raise TranscriptionError("Gemini 响应中缺少转写文本")
+            return clean_transcript_text(result)
         except TranscriptionError:
             raise
         except Exception as exc:
-            raise TranscriptionError(f"Google Gemini 转写请求失败: {exc}") from exc
+            raise provider_error("Google Gemini", exc) from None
         finally:
             if uploaded_file is not None and getattr(uploaded_file, "name", None):
                 try:
@@ -159,11 +170,14 @@ class GeminiTranscriber(Transcriber):
                 generation_config={"transcription_config": transcription_cfg},
                 store=False,
             )
-            return clean_transcript_text(getattr(interaction, "output_text", ""))
+            result = getattr(interaction, "output_text", None)
+            if not isinstance(result, str):
+                raise TranscriptionError("Gemini 响应中缺少转写文本")
+            return clean_transcript_text(result)
         except TranscriptionError:
             raise
         except Exception as exc:
-            raise TranscriptionError(f"Google Gemini Transcribe 请求失败: {exc}") from exc
+            raise provider_error("Google Gemini", exc) from None
         finally:
             if uploaded_file is not None and getattr(uploaded_file, "name", None):
                 try:

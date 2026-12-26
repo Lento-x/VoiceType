@@ -3,6 +3,7 @@ package com.voicetype.android.service
 import android.content.ComponentName
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import com.voicetype.android.data.SettingsRepository
 import com.voicetype.android.util.AccessibilityAutoHealer
 import com.voicetype.android.util.AppDiagnostics
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -42,7 +43,9 @@ class VoiceTypeNotificationKeepAliveService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         _isConnected.value = false
         try {
-            requestRebind(ComponentName(applicationContext, VoiceTypeNotificationKeepAliveService::class.java))
+            if (SettingsRepository.getInstance(this).current.masterEnabled) {
+                requestRebind(ComponentName(applicationContext, VoiceTypeNotificationKeepAliveService::class.java))
+            }
         } catch (_: Throwable) {
         }
         super.onListenerDisconnected()

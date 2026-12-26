@@ -1,5 +1,5 @@
 <resources>
     <string name="app_name">VoiceType</string>
     <string name="accessibility_service_label">VoiceType 输入框感知服务</string>
-    <string name="accessibility_service_description">仅用于感知当前光标是否进入输入框，并在转写后将文字直接填入光标处（悬浮窗由 VoiceType 软件自身独立控制）。重要提示：请只开启最上方的服务总开关，切勿开启下方的“快捷方式 / 悬浮按钮”，否则系统会生成一个点击即关闭无障碍的系统快捷图标。</string>
+    <string name="accessibility_service_description">检测输入焦点并在光标处粘贴语音转写。开启上下文纠错后，开始录音时会读取当前窗口的相关文本，随录音交给所选转写服务。可在 VoiceType 设置中关闭。只需开启服务，建议关闭系统快捷方式，避免误关无障碍。</string>
 </resources>

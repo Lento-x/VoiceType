@@ -3,6 +3,11 @@ package com.voicetype.android.transcriber
 import com.voicetype.android.data.ProviderType
 import com.voicetype.android.data.TranscribeMode
 import com.voicetype.android.data.VoiceTypeConfig
+import com.voicetype.android.data.bailianRoutes
+import com.voicetype.android.data.providerBase
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -12,7 +17,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.net.URI
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 
@@ -81,19 +85,28 @@ object TranscriberFactory {
     private val sharedHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .writeTimeout(90, TimeUnit.SECONDS)
             .build()
     }
 
-    fun create(config: VoiceTypeConfig, client: OkHttpClient = sharedHttpClient): Transcriber =
-        when (config.provider) {
+    fun cancelOngoingRequests() {
+        sharedHttpClient.dispatcher.cancelAll()
+    }
+
+    fun create(config: VoiceTypeConfig, client: OkHttpClient = sharedHttpClient, owner: Job? = null): Transcriber {
+        // Do not follow redirects with a recording or a custom authentication header.
+        val guardedClient = client.newBuilder().followRedirects(false).followSslRedirects(false).addInterceptor { chain ->
+            owner?.ensureActive() // 包括第一次请求返回后才发起的二段润色
+            chain.proceed(chain.request())
+        }.build()
+        return when (config.provider) {
             ProviderType.DEEPSEEK -> DeepSeekTranscriber(
                 apiKey = config.deepseekApiKey.trim(),
                 baseUrl = config.deepseekBaseUrl.trim(),
                 chatModel = config.deepseekChatModel.trim(),
                 polishMinChars = config.deepseekPolishMinChars,
-                httpClient = client,
+                httpClient = guardedClient,
             )
             ProviderType.BAILIAN -> BailianTranscriber(
                 apiKey = config.bailianApiKey.trim(),
@@ -101,18 +114,46 @@ object TranscriberFactory {
                 model = config.bailianModel.trim(),
                 language = config.bailianLanguage.trim(),
                 polishModel = config.bailianPolishModel.trim(),
-                httpClient = client,
+                httpClient = guardedClient,
             )
             ProviderType.GEMINI -> GeminiTranscriber(
                 apiKey = config.geminiApiKey.trim(),
                 model = config.geminiModel.trim(),
-                httpClient = client,
+                endpointUrl = (providerBase(ProviderType.GEMINI, config.geminiBaseUrl)
+                    ?: throw TranscriptionException("请检查 Gemini 接口地址")) + "/v1beta/interactions",
+                httpClient = guardedClient,
+            )
+            ProviderType.CUSTOM -> CompatibleTranscriber(
+                config.activeCustom ?: throw TranscriptionException("请重新选择自定义供应商"),
+                guardedClient,
             )
         }
+    }
 }
 
-private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-private val WAV_MEDIA_TYPE = "audio/wav".toMediaType()
+internal val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+internal val WAV_MEDIA_TYPE = "audio/wav".toMediaType()
+
+// 只把实际字符串作为可粘贴的文本。显式空串代表静音，字段缺失时保留重试机会。
+internal fun parseResponse(body: String, source: String): JSONObject = try {
+    JSONObject(body)
+} catch (_: org.json.JSONException) {
+    // 原始解析异常可能包含整个响应、转写原文和错误详情，不传入诊断日志。
+    throw TranscriptionException("$source 返回格式异常")
+}
+
+private fun JSONObject.textValue(key: String = "text"): String? = opt(key) as? String
+
+private fun extractContent(content: Any?): String? = when (content) {
+    is String -> content
+    is JSONArray -> (0 until content.length()).mapNotNull {
+        content.optJSONObject(it)?.textValue()
+    }.takeIf { it.isNotEmpty() }?.joinToString("")
+    else -> null
+}
+
+internal fun JSONObject.choiceText(): String? =
+    extractContent(optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.opt("content"))
 
 /** DeepSeek 两阶段后端：/v1/tools/asr 获取逐字稿 + 超过阈值或有上下文时 deepseek-chat 润色纠偏。 */
 class DeepSeekTranscriber(
@@ -147,7 +188,7 @@ class DeepSeekTranscriber(
             .build()
 
         val httpReq = Request.Builder()
-            .url("$normalizedBase/v1/tools/asr")
+            .url("${normalizedBase.removeSuffix("/v1")}/v1/tools/asr")
             .header("Authorization", "Bearer $apiKey")
             .post(multipart)
             .build()
@@ -155,10 +196,11 @@ class DeepSeekTranscriber(
         httpClient.newCall(httpReq).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw TranscriptionException("DeepSeek ASR 失败 (HTTP ${resp.code}): ${body.take(180)}")
+                throw TranscriptionException("DeepSeek ASR 失败 (HTTP ${resp.code})")
             }
-            val json = JSONObject(body)
-            return PromptBuilder.cleanOutput(json.optString("text", ""))
+            val json = parseResponse(body, "DeepSeek ASR")
+            val text = json.opt("text") as? String ?: throw TranscriptionException("DeepSeek ASR 缺少转写文本")
+            return PromptBuilder.cleanOutput(text)
         }
     }
 
@@ -201,19 +243,18 @@ class DeepSeekTranscriber(
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        httpClient.newCall(httpReq).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw TranscriptionException("DeepSeek 润色失败 (HTTP ${resp.code}): ${body.take(180)}")
+        // 二阶段润色降级保护：若一阶段 ASR 已成功拿到逐字稿，但二阶段润色超时/报错，自动保底返回逐字稿，绝不让用户白说！
+        return try {
+            httpClient.newCall(httpReq).execute().use { resp ->
+                if (!resp.isSuccessful) return rawText
+                val body = resp.body?.string().orEmpty()
+                val json = JSONObject(body)
+                PromptBuilder.cleanOutput(json.choiceText()).ifEmpty { rawText }
             }
-            val json = JSONObject(body)
-            val choices = json.optJSONArray("choices")
-            if (choices != null && choices.length() > 0) {
-                val content = choices.getJSONObject(0).optJSONObject("message")?.optString("content", "")
-                val cleaned = PromptBuilder.cleanOutput(content)
-                if (cleaned.isNotEmpty()) return cleaned
-            }
-            return rawText
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            rawText
         }
     }
 }
@@ -254,25 +295,23 @@ class BailianTranscriber(
         }
 
         if (text.isNotEmpty() && request.mode == TranscribeMode.SMART && polishModel.isNotBlank()) {
-            text = polishWithCompatibleModel(text, effectivePrompt)
+            text = try {
+                polishWithCompatibleModel(text, effectivePrompt)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                text // 可选的二段接口超时、断网或返回非 JSON 时保留一段转写
+            }
         }
         return text
     }
 
-    private fun deriveOrigin(): String = try {
-        val u = URI(rawBaseUrl)
-        val port = if (u.port > 0) ":${u.port}" else ""
-        "${u.scheme}://${u.host}$port"
-    } catch (_: Exception) {
-        "https://dashscope.aliyuncs.com"
+    private val routes by lazy {
+        bailianRoutes(rawBaseUrl) ?: throw TranscriptionException("请检查百炼的接口地址")
     }
 
     private fun callNative(request: TranscriptionRequest, dataUri: String, systemPrompt: String): String {
-        val url = if (rawBaseUrl.contains("/api/v1/services/aigc/multimodal-generation/generation")) {
-            rawBaseUrl
-        } else {
-            "${deriveOrigin()}/api/v1/services/aigc/multimodal-generation/generation"
-        }
+        val url = "${routes.native}/services/aigc/multimodal-generation/generation"
 
         val messages = JSONArray().apply {
             if (systemPrompt.isNotBlank()) {
@@ -316,24 +355,20 @@ class BailianTranscriber(
                 return ""
             }
             if (!resp.isSuccessful) {
-                throw TranscriptionException("阿里云百炼失败 (HTTP ${resp.code}): ${body.take(180)}")
+                throw TranscriptionException("阿里云百炼失败 (HTTP ${resp.code})")
             }
-            val json = JSONObject(body)
-            if (json.has("code") && json.optString("code").isNotBlank()) {
+            val json = parseResponse(body, "百炼")
+            if (!json.isNull("code") && json.optString("code").isNotBlank()) {
                 val msg = json.optString("message", "")
-                if (msg.contains("ASR_RESPONSE_HAVE_NO_WORDS")) return ""
-                throw TranscriptionException("阿里云百炼报错 (${json.optString("code")}): $msg")
+                if (json.optString("code") == "ASR_RESPONSE_HAVE_NO_WORDS" || msg.contains("ASR_RESPONSE_HAVE_NO_WORDS")) return ""
+                throw TranscriptionException("百炼接口返回错误，请检查密钥、模型与额度")
             }
             return PromptBuilder.cleanOutput(extractNativeText(json))
         }
     }
 
     private fun callCompatible(dataUri: String, systemPrompt: String): String {
-        val compatBase = if (rawBaseUrl.contains("/compatible-mode/")) {
-            rawBaseUrl
-        } else {
-            "${deriveOrigin()}/compatible-mode/v1"
-        }
+        val compatBase = routes.compatible
 
         val messages = JSONArray().apply {
             if (systemPrompt.isNotBlank()) {
@@ -374,22 +409,18 @@ class BailianTranscriber(
         httpClient.newCall(httpReq).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw TranscriptionException("阿里云百炼失败 (HTTP ${resp.code}): ${body.take(180)}")
+                if (resp.code == 400 && body.contains("ASR_RESPONSE_HAVE_NO_WORDS")) return ""
+                throw TranscriptionException("阿里云百炼失败 (HTTP ${resp.code})")
             }
-            val json = JSONObject(body)
-            val choices = json.optJSONArray("choices")
-            if (choices == null || choices.length() == 0) return ""
-            val contentAny = choices.getJSONObject(0).optJSONObject("message")?.opt("content")
-            return PromptBuilder.cleanOutput(extractContentAny(contentAny))
+            val json = parseResponse(body, "百炼")
+            if (json.textValue("code") == "ASR_RESPONSE_HAVE_NO_WORDS" ||
+                json.textValue("message")?.contains("ASR_RESPONSE_HAVE_NO_WORDS") == true) return ""
+            return PromptBuilder.cleanOutput(json.choiceText() ?: throw TranscriptionException("百炼未返回转写结果"))
         }
     }
 
     private fun polishWithCompatibleModel(rawText: String, systemPrompt: String): String {
-        val compatBase = if (rawBaseUrl.contains("/compatible-mode/")) {
-            rawBaseUrl
-        } else {
-            "${deriveOrigin()}/compatible-mode/v1"
-        }
+        val compatBase = routes.compatible
         val payload = JSONObject()
             .put("model", polishModel)
             .put("temperature", 0.1)
@@ -414,41 +445,20 @@ class BailianTranscriber(
         httpClient.newCall(httpReq).execute().use { resp ->
             if (!resp.isSuccessful) return rawText
             val json = JSONObject(resp.body?.string().orEmpty())
-            val choices = json.optJSONArray("choices") ?: return rawText
-            if (choices.length() == 0) return rawText
-            val polished = PromptBuilder.cleanOutput(
-                extractContentAny(choices.getJSONObject(0).optJSONObject("message")?.opt("content"))
-            )
+            val polished = PromptBuilder.cleanOutput(json.choiceText())
             return polished.ifEmpty { rawText }
         }
     }
 
     private fun extractNativeText(json: JSONObject): String {
-        json.optString("text", "").takeIf { it.isNotBlank() }?.let { return it }
         val output = json.optJSONObject("output")
-        if (output != null) {
-            output.optString("text", "").takeIf { it.isNotBlank() }?.let { return it }
-            val choices = output.optJSONArray("choices")
-            if (choices != null && choices.length() > 0) {
-                val c = extractContentAny(choices.getJSONObject(0).optJSONObject("message")?.opt("content"))
-                if (c.isNotBlank()) return c
-            }
-            output.optJSONObject("sentence")?.optString("text", "")?.takeIf { it.isNotBlank() }?.let { return it }
-        }
-        json.optJSONObject("sentence")?.optString("text", "")?.takeIf { it.isNotBlank() }?.let { return it }
-        return ""
-    }
-
-    private fun extractContentAny(content: Any?): String = when (content) {
-        is String -> content
-        is JSONArray -> buildString {
-            for (i in 0 until content.length()) {
-                val obj = content.optJSONObject(i)
-                val t = obj?.optString("text", "")
-                if (!t.isNullOrEmpty()) append(t)
-            }
-        }
-        else -> ""
+        val candidates = listOfNotNull(
+            json.textValue(), output?.textValue(), output?.choiceText(),
+            output?.optJSONObject("sentence")?.textValue(), extractContent(output?.optJSONArray("transcripts")),
+            json.optJSONObject("sentence")?.textValue(),
+        )
+        if (candidates.isEmpty()) throw TranscriptionException("百炼未返回转写结果")
+        return candidates.firstOrNull { it.isNotBlank() }.orEmpty()
     }
 }
 
@@ -482,9 +492,9 @@ class GeminiTranscriber(
         httpClient.newCall(httpReq).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw TranscriptionException("Gemini 请求失败 (HTTP ${resp.code}): ${body.take(180)}")
+                throw TranscriptionException("Gemini 请求失败 (HTTP ${resp.code})")
             }
-            return PromptBuilder.cleanOutput(extractInteractionText(JSONObject(body)))
+            return PromptBuilder.cleanOutput(extractInteractionText(parseResponse(body, "Gemini")))
         }
     }
 
@@ -544,7 +554,8 @@ class GeminiTranscriber(
     }
 
     private fun extractInteractionText(json: JSONObject): String {
-        json.optString("output_text", "").takeIf { it.isNotBlank() }?.let { return it }
+        val direct = json.textValue("output_text")
+        if (!direct.isNullOrBlank()) return direct
         // Interactions API steps 数组：提取尾部连续 model_output 中的 text 内容
         val steps = json.optJSONArray("steps")
         if (steps != null && steps.length() > 0) {
@@ -557,7 +568,7 @@ class GeminiTranscriber(
                     for (j in 0 until content.length()) {
                         val item = content.optJSONObject(j) ?: continue
                         if (item.optString("type") == "text") {
-                            item.optString("text", "").takeIf { it.isNotEmpty() }?.let { stepTexts.add(it) }
+                            item.textValue()?.let { stepTexts.add(it) }
                         }
                     }
                     if (stepTexts.isNotEmpty()) {
@@ -576,11 +587,11 @@ class GeminiTranscriber(
             for (i in 0 until outputs.length()) {
                 val item = outputs.optJSONObject(i) ?: continue
                 if (item.optString("type") == "text") {
-                    item.optString("text", "").takeIf { it.isNotEmpty() }?.let { parts.add(it) }
+                    item.textValue()?.let { parts.add(it) }
                 }
             }
             if (parts.isNotEmpty()) return parts.joinToString("")
         }
-        return ""
+        return direct ?: throw TranscriptionException("Gemini 未返回转写文本")
     }
 }

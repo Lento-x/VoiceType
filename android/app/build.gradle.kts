@@ -11,14 +11,25 @@ android {
     applicationId = "com.voicetype.android"
     minSdk = 26
     targetSdk = 35
-    versionCode = 1
-    versionName = "1.0.0"
+    versionCode = 2
+    versionName = "2.0.0"
   }
 
   buildTypes {
     release {
       isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+    }
+
+    // GitHub v1.0.0 使用原构建机的调试证书。继续沿用该签名以便覆盖升级。
+    // local 关闭调试入口，不包含 debugImplementation 的 Compose 工具。
+    // 应用商店发行使用 release 并单独配置发布密钥。
+    val releaseBuild = getByName("release")
+    create("local") {
+      initWith(releaseBuild)
+      isDebuggable = false
+      signingConfig = signingConfigs.getByName("debug")
+      matchingFallbacks += "release"
     }
   }
 
@@ -68,5 +79,5 @@ dependencies {
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.okhttp.mockwebserver)
-  testImplementation("org.json:json:20240303")
+  testImplementation(libs.json)
 }

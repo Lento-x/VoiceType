@@ -18,6 +18,8 @@ import numpy as np
 import pystray
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+from config import APP_VERSION
+
 try:
     import winsound
 except ImportError:  # pragma: no cover
@@ -438,7 +440,7 @@ class StatusCapsule:
         self._pad_x = self._dp(14)
         self._pad_top = self._dp(8)
         self._pad_bottom = self._dp(16)
-        self._pill_h = self._dp(38)
+        self._pill_h = self._dp(44)
 
         self._cmd_queue: queue.Queue[tuple[str, dict]] = queue.Queue()
         self._state: str = "hidden"  # hidden | listening | transcribing | success | error
@@ -451,6 +453,8 @@ class StatusCapsule:
         self._smoothed_bars: list[float] = [0.16] * 5
         self._anim_phase: float = 0.0
         self._hide_after_id: str | None = None
+        self._listening_since = 0.0
+        self._preview_saved: tuple[str, float, bool] | None = None
 
         self._pill_w: int = self._dp(160)
         self._win_w: int = self._pill_w + self._pad_x * 2
@@ -459,8 +463,8 @@ class StatusCapsule:
         self._pos_y: int = 0
 
         s = self._SUPERSAMPLE
-        self._font_title = _load_windows_font(int(round(12.5 * self._dpi * s)), bold=False)
-        self._font_tag = _load_windows_font(int(round(10.5 * self._dpi * s)), bold=False)
+        self._font_title = _load_windows_font(int(round(14 * self._dpi * s)), bold=False)
+        self._font_tag = _load_windows_font(int(round(12 * self._dpi * s)), bold=False)
         self._base_cache: dict[tuple[int, int], Image.Image] = {}
 
         # 主线程隐藏 Tk root（承接事件循环与设置窗口）
@@ -530,19 +534,18 @@ class StatusCapsule:
     def hide(self) -> None:
         self._cmd_queue.put(("hide", {}))
 
-    def preview_demo(self) -> None:
-        """播放约 3 秒的极简悬浮胶囊动效预览（供设置界面一键体验）。"""
-        def _demo() -> None:
-            self.show_listening("正在聆听", "上下文")
-            for step in range(28):
-                level = 0.22 + 0.68 * abs(math.sin(step * 0.42))
-                self.update_level(level)
-                time.sleep(0.05)
-            self.show_transcribing("正在转写")
-            time.sleep(1.0)
-            self.show_success("已上屏", auto_hide_ms=800)
+    def preview_demo(self, position=None, opacity=None, show_waveform=None) -> None:
+        """使用当前草稿预览。真实录音或转写总是优先，预览不创建工作线程。"""
+        self._cmd_queue.put(("preview", dict(position=position, opacity=opacity, show_waveform=show_waveform)))
 
-        threading.Thread(target=_demo, name="CapsulePreview", daemon=True).start()
+    def _end_preview(self):
+        if self._preview_saved is not None:
+            self.position, self.opacity, self.show_waveform = self._preview_saved
+            self._preview_saved = None
+
+    def _elapsed(self):
+        seconds = max(0, int(time.monotonic() - self._listening_since))
+        return f"{seconds // 60}:{seconds % 60:02d}"
 
     def update_appearance(
         self,
@@ -601,11 +604,13 @@ class StatusCapsule:
         dummy = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
         tb = dummy.textbbox((0, 0), title or "", font=self._font_title)
         text_w = (tb[2] - tb[0]) / s
+        if state == "listening":
+            text_w += dummy.textlength("   88:88", font=self._font_tag) / s
         if tag:
             gb = dummy.textbbox((0, 0), f" · {tag}", font=self._font_tag)
             text_w += (gb[2] - gb[0]) / s
         left_pad = self._dp(34)
-        right_pad = self._dp(48) if (state == "listening" and self.show_waveform) else self._dp(18)
+        right_pad = self._dp(54) if (state == "listening" and self.show_waveform) else self._dp(18)
         return int(max(self._dp(92), min(self._dp(360), left_pad + text_w + right_pad)))
 
     def _get_or_build_base_layer(self, win_w: int, win_h: int) -> Image.Image:
@@ -640,8 +645,8 @@ class StatusCapsule:
         gd = ImageDraw.Draw(grad)
         for row in range(pill_h):
             t = row / max(1, pill_h - 1)
-            v = int(28 - 10 * t)  # #1C1C1F -> #121214
-            gd.line((0, row, pill_w, row), fill=(v, v, v + 2, 240))
+            v = int(26 - 10 * t)
+            gd.line((0, row, pill_w, row), fill=(v, v + 8, v + 11, 248))
 
         mask = Image.new("L", (pill_w, pill_h), 0)
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, pill_w - 1, pill_h - 1), radius=radius, fill=255)
@@ -664,7 +669,7 @@ class StatusCapsule:
         return canvas
 
     def _compose_frame_image(self) -> Image.Image:
-        """在哑光底座上绘制单行极简状态徽标、文字与纯白圆角声波，再 2× LANCZOS 下采样。"""
+        """在哑光底座上绘制状态徽标、计时、文字与圆角声波，再 2× LANCZOS 下采样。"""
         s = self._SUPERSAMPLE
         base = self._get_or_build_base_layer(self._win_w, self._win_h)
         frame = base.copy()
@@ -679,12 +684,12 @@ class StatusCapsule:
         # ---- 1. 左侧极简状态标识 ----
         icon_cx = px + self._dp(19) * s
         if self._state == "listening":
-            # 经典克制的录音小红点（纯正红 #E5484D，呼吸明暗变化，绝无粉色光晕）
+            # 录音提示点
             pulse = 0.72 + 0.28 * math.sin(self._anim_phase * 2.4)
             r = self._dp(4.0) * s
             draw.ellipse(
                 (icon_cx - r, cy - r, icon_cx + r, cy + r),
-                fill=(229, 72, 77, int(255 * pulse)),
+                fill=(255, 112, 77, int(255 * pulse)),
             )
 
         elif self._state == "transcribing":
@@ -720,17 +725,14 @@ class StatusCapsule:
         title = self._label_text
         draw.text((text_x, cy), title, font=self._font_title, fill=(244, 244, 245, 248), anchor="lm")
 
-        if self._sub_text:
-            tb = draw.textbbox((text_x, cy), title, font=self._font_title, anchor="lm")
-            draw.text(
-                (tb[2], cy + int(0.5 * self._dpi * s)),
-                f" · {self._sub_text}",
-                font=self._font_tag,
-                fill=(161, 161, 170, 220),
-                anchor="lm",
-            )
+        if self._sub_text or self._state == "listening":
+            right = text_x + draw.textlength(title, font=self._font_title)
+            secondary = "   " + self._elapsed() if self._state == "listening" else ""
+            if self._sub_text:
+                secondary += f" · {self._sub_text}"
+            draw.text((right, cy), secondary, font=self._font_tag, fill=(208, 222, 224, 244), anchor="lm")
 
-        # ---- 3. 右侧纯白极简圆角声波条（仅录音态） ----
+        # 3. 录音时显示实时音量
         if self._state == "listening" and self.show_waveform:
             bar_count = len(self._smoothed_bars)
             bar_w = max(2, int(round(2.4 * self._dpi * s)))
@@ -746,7 +748,7 @@ class StatusCapsule:
                 draw.rounded_rectangle(
                     (bx1, by1, bx1 + bar_w, by2),
                     radius=max(1, bar_w // 2),
-                    fill=(244, 244, 245, alpha),
+                    fill=(128, 232, 196, alpha),
                 )
 
         return frame.resize((self._win_w, self._win_h), Image.Resampling.LANCZOS)
@@ -788,6 +790,7 @@ class StatusCapsule:
 
     def _finalize_hide(self) -> None:
         self._cancel_auto_hide()
+        self._end_preview()
         self._state = "hidden"
         self._visible = False
         self._fading_out = False
@@ -812,6 +815,20 @@ class StatusCapsule:
             except queue.Empty:
                 break
 
+            if cmd == "preview":
+                if self._state != "hidden" and self._preview_saved is None:
+                    continue
+                self._end_preview()
+                self._preview_saved = (self.position, self.opacity, self.show_waveform)
+                self.position = payload.get("position") or self.position
+                if payload.get("opacity") is not None:
+                    self.opacity = float(payload["opacity"])
+                if payload.get("show_waveform") is not None:
+                    self.show_waveform = bool(payload["show_waveform"])
+                cmd, payload = "show", dict(state="listening", text="正在聆听", sub_text="预览")
+            elif cmd in ("show", "hide", "config") and self._preview_saved is not None:
+                self._finalize_hide()
+
             if cmd == "quit":
                 should_quit = True
                 break
@@ -828,10 +845,12 @@ class StatusCapsule:
                 self.show_waveform = bool(payload["show_waveform"])
                 self.margin_x = int(payload["margin_x"])
                 self.margin_y = int(payload["margin_y"])
+                if self._visible:
+                    self._show_noactivate(self._estimate_pill_width(self._label_text, self._sub_text, self._state))
             elif cmd == "level":
                 self._audio_level = float(payload["level"])
             elif cmd == "sub_text":
-                if self._state != "hidden":
+                if self._state == "listening" and self._preview_saved is None:
                     self._sub_text = str(payload.get("sub_text", ""))
                     new_w = self._estimate_pill_width(self._label_text, self._sub_text, self._state)
                     if new_w != self._pill_w:
@@ -841,6 +860,10 @@ class StatusCapsule:
             elif cmd == "show":
                 self._cancel_auto_hide()
                 self._state = str(payload["state"])
+                if self._state == "listening":
+                    self._listening_since = time.monotonic()
+                    self._audio_level = 0
+                    self._smoothed_bars = [0.16] * 5
                 self._label_text = str(payload["text"])
                 self._sub_text = str(payload.get("sub_text", ""))
                 pill_w = self._estimate_pill_width(self._label_text, self._sub_text, self._state)
@@ -863,6 +886,20 @@ class StatusCapsule:
                 pass
             return
 
+        if self._preview_saved is not None:
+            seconds = time.monotonic() - self._listening_since
+            if seconds >= 3.2:
+                self._begin_hide()
+            elif seconds >= 2.4 and self._state != "success":
+                self._state, self._label_text = "success", "预览结束"
+                self._sub_text = ""
+                self._show_noactivate(self._estimate_pill_width(self._label_text, "", self._state))
+            elif 1.4 <= seconds < 2.4 and self._state != "transcribing":
+                self._state, self._label_text = "transcribing", "正在转写"
+                self._show_noactivate(self._estimate_pill_width(self._label_text, "预览", self._state))
+            else:
+                self._audio_level = 0.22 + 0.68 * abs(math.sin(seconds * 8.4))
+
         if self._state != "hidden":
             self._anim_phase += 0.14
             if self._fading_out:
@@ -872,7 +909,8 @@ class StatusCapsule:
                 else:
                     self._present_frame()
             else:
-                if self._fade < 1.0:
+                fade_changed = self._fade < 1.0
+                if fade_changed:
                     self._fade = min(1.0, self._fade + 0.25)
                 if self._state == "listening":
                     weights = (0.50, 0.85, 1.0, 0.85, 0.50)
@@ -880,9 +918,10 @@ class StatusCapsule:
                         idle_ripple = 0.14 + 0.08 * math.sin(self._anim_phase * 2.5 + idx * 1.05)
                         target = min(1.0, max(idle_ripple, self._audio_level * wgt * 1.15))
                         self._smoothed_bars[idx] = self._smoothed_bars[idx] * 0.52 + target * 0.48
-                self._present_frame()
+                if fade_changed or self._state in ("listening", "transcribing"):
+                    self._present_frame()
 
-        self._root.after(30, self._tick)
+        self._root.after(30 if self._visible else 45, self._tick)
 
 
 def create_tray_icon_image(state: str = "idle") -> Image.Image:
@@ -892,14 +931,14 @@ def create_tray_icon_image(state: str = "idle") -> Image.Image:
     draw = ImageDraw.Draw(img)
 
     bg_colors = {
-        "idle": (24, 24, 27, 255),          # 哑光黑曜石
+        "idle": (20, 29, 32, 255),          # 哑光黑曜石
         "listening": (220, 38, 38, 255),    # 纯正录音红
-        "transcribing": (63, 63, 70, 255),  # 深石墨灰
+        "transcribing": (0, 109, 86, 255),  # 转写中
     }
     bg = bg_colors.get(state, bg_colors["idle"])
 
     draw.ellipse((12, 12, size - 12, size - 12), fill=bg)
-    white = (250, 250, 250, 255)
+    white = (128, 232, 196, 255) if state == "idle" else (250, 250, 250, 255)
     draw.rounded_rectangle((100, 52, 156, 140), radius=28, fill=white)
     draw.arc((74, 82, 182, 168), start=0, end=180, fill=white, width=14)
     draw.line((128, 166, 128, 198), fill=white, width=14)
@@ -928,8 +967,12 @@ class TrayManager:
         on_toggle_autostart: Callable[[], None] | None = None,
         get_context_enabled: Callable[[], bool] | None = None,
         on_toggle_context: Callable[[], None] | None = None,
+        has_pending_text: Callable[[], bool] | None = None,
+        on_copy_pending: Callable[[], None] | None = None,
+        get_provider_labels: Callable[[], dict[str, str]] | None = None,
     ) -> None:
         self._get_provider = get_provider
+        self._get_provider_labels = get_provider_labels or (lambda: PROVIDER_LABELS)
         self._get_mode = get_mode
         self._get_hotkey = get_hotkey
         self._has_cached_audio = has_cached_audio
@@ -944,6 +987,8 @@ class TrayManager:
         self._on_toggle_autostart = on_toggle_autostart
         self._get_context_enabled = get_context_enabled
         self._on_toggle_context = on_toggle_context
+        self._has_pending_text = has_pending_text
+        self._on_copy_pending = on_copy_pending
 
         self._icons = {
             "idle": create_tray_icon_image("idle"),
@@ -960,37 +1005,28 @@ class TrayManager:
         self._thread: threading.Thread | None = None
 
     def _build_tooltip(self) -> str:
-        prov = PROVIDER_LABELS.get(self._get_provider(), self._get_provider())
+        prov = self._get_provider_labels().get(self._get_provider(), "请重新选择供应商")
         mode = MODE_LABELS.get(self._get_mode(), self._get_mode())
         hotkey = self._get_hotkey()
-        return f"VoiceType | {prov} · {mode} | 按住 {hotkey}"
+        return f"VoiceType {APP_VERSION} | {prov} · {mode} | 按住 {hotkey}"
 
     def _status_label(self, _item: pystray.MenuItem) -> str:
-        prov = PROVIDER_LABELS.get(self._get_provider(), self._get_provider())
+        prov = self._get_provider_labels().get(self._get_provider(), "请重新选择供应商")
         mode = MODE_LABELS.get(self._get_mode(), self._get_mode())
         return f"当前：{prov} · {mode} ({self._get_hotkey()})"
 
     def _build_menu(self) -> pystray.Menu:
-        provider_menu = pystray.Menu(
-            pystray.MenuItem(
-                "阿里云百炼 (qwen-audio-3.1-asr-flash / qwen3)",
-                lambda _icon, _item: self._on_switch_provider("bailian"),
-                checked=lambda _item: self._get_provider() == "bailian",
+        def provider_item(key, title):
+            return pystray.MenuItem(
+                title,
+                lambda _icon, _item: self._on_switch_provider(key),
+                checked=lambda _item: self._get_provider() == key,
                 radio=True,
-            ),
-            pystray.MenuItem(
-                "DeepSeek (ASR + deepseek-chat)",
-                lambda _icon, _item: self._on_switch_provider("deepseek"),
-                checked=lambda _item: self._get_provider() == "deepseek",
-                radio=True,
-            ),
-            pystray.MenuItem(
-                "Google Gemini (gemini-helium)",
-                lambda _icon, _item: self._on_switch_provider("gemini"),
-                checked=lambda _item: self._get_provider() == "gemini",
-                radio=True,
-            ),
-        )
+            )
+
+        provider_menu = pystray.Menu(lambda: [
+            provider_item(k, v) for k, v in self._get_provider_labels().items()
+        ])
 
         mode_menu = pystray.Menu(
             pystray.MenuItem(
@@ -1019,12 +1055,18 @@ class TrayManager:
             pystray.MenuItem("切换模型后端", provider_menu),
             pystray.MenuItem("切换转写模式", mode_menu),
             pystray.MenuItem(
-                "重试上次转写",
+                lambda _: f"重试上次转写 · {self._get_provider_labels().get(self._get_provider(), '检查服务')}",
                 lambda _icon, _item: self._on_retry_last(),
                 enabled=lambda _item: self._has_cached_audio(),
             ),
             pystray.Menu.SEPARATOR,
         ]
+        if self._has_pending_text and self._on_copy_pending:
+            items.append(pystray.MenuItem(
+                "复制未上屏的转写",
+                lambda _icon, _item: self._on_copy_pending(),
+                enabled=lambda _item: self._has_pending_text(),
+            ))
         if self._get_context_enabled is not None and self._on_toggle_context is not None:
             items.append(
                 pystray.MenuItem(

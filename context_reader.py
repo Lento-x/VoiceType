@@ -120,6 +120,9 @@ class ContextSnapshot:
     recent_history: list[str] = field(default_factory=list)
     blocked_by_privacy: bool = False
     elapsed_ms: float = 0.0
+    # 仅用于本进程粘贴前的比较，绝不进入提示词、日志或持久化配置。
+    focus_id: tuple[int, ...] = field(default=(), repr=False)
+    password_field: bool = False
 
     @property
     def window_key(self) -> tuple[str, str]:
@@ -154,14 +157,15 @@ class ContextSnapshot:
         if max_chars > 0 and len(combined) > max_chars:
             # 保留窗口头 + 末尾最新上下文
             if self.window_title and len(sections) > 1:
-                head = sections[0]
-                budget = max(80, max_chars - len(head) - 10)
+                head = sections[0][:max_chars // 3]
+                budget = max(1, max_chars - len(head) - 3)
                 tail = "\n\n".join(sections[1:])
                 if len(tail) > budget:
                     tail = "…" + tail[-budget:]
                 combined = f"{head}\n\n{tail}"
             else:
-                combined = "…" + combined[-max_chars:]
+                combined = "…" + combined[-max(1, max_chars-1):]
+            combined = combined[:max_chars]
         return combined
 
 
@@ -232,6 +236,12 @@ class SessionContextMemory:
         with self._lock:
             self.max_items = max(1, int(max_items))
             self.ttl_seconds = max(10.0, float(ttl_seconds))
+            for key, bucket in self._buckets.items():
+                self._buckets[key] = deque(bucket, maxlen=self.max_items)
+
+    def clear(self):
+        with self._lock:
+            self._buckets.clear()
 
     def record(self, window_key: tuple[str, str], text: str) -> None:
         cleaned = (text or "").strip()
@@ -277,6 +287,21 @@ class SessionContextMemory:
             self._buckets.pop(k, None)
 
 
+@dataclass
+class _FocusCheck:
+    hwnd: int
+    focus_id: tuple[int, ...]
+    result: concurrent.futures.Future[bool] = field(default_factory=concurrent.futures.Future)
+
+
+def _runtime_id(element: object) -> tuple[int, ...]:
+    """UIA identifiers are opaque. Keep the integer array, never the COM object."""
+    try:
+        return tuple(int(n) for n in element.GetRuntimeId())  # type: ignore[attr-defined]
+    except Exception:
+        return ()
+
+
 class ContextReader:
     """后台 COM 专线程 UIA 上下文采集器 + 滚动记忆管理器。"""
 
@@ -308,7 +333,7 @@ class ContextReader:
         )
 
         self._lock = threading.Lock()
-        self._task_queue: queue.Queue[tuple[str, concurrent.futures.Future | None] | None] = queue.Queue()
+        self._task_queue: queue.Queue[tuple[int, concurrent.futures.Future[ContextSnapshot]] | _FocusCheck | None] = queue.Queue()
         self._worker: threading.Thread | None = None
         self._stopped = False
 
@@ -326,12 +351,15 @@ class ContextReader:
         privacy_blacklist: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         with self._lock:
+            privacy_changed = privacy_blacklist is not None and self.privacy_blacklist != list(privacy_blacklist)
             self.enabled = bool(enabled)
             self.read_uia = bool(read_uia)
             self.use_session_memory = bool(use_session_memory)
             self.max_chars = max(100, int(max_chars))
             if privacy_blacklist is not None:
                 self.privacy_blacklist = list(privacy_blacklist)
+        if not self.enabled or not self.use_session_memory or privacy_changed:
+            self.memory.clear()
         self.memory.update_limits(session_memory_max_items, session_memory_ttl_seconds)
         if self.enabled and self.read_uia:
             self._ensure_worker_started()
@@ -359,30 +387,42 @@ class ContextReader:
         """将刚成功转写的文本写入对应窗口的短期内存记忆。"""
         if not self.enabled or not self.use_session_memory or not text:
             return
-        if snapshot is not None and snapshot.blocked_by_privacy:
+        if snapshot is None or snapshot.blocked_by_privacy or not any(snapshot.window_key):
             return
-        key = snapshot.window_key if snapshot is not None else ("", "")
+        if is_privacy_blocked(snapshot.window_title, snapshot.process_name, self.privacy_blacklist):
+            return
+        key = snapshot.window_key
         self.memory.record(key, text)
 
-    def capture_async(self) -> concurrent.futures.Future[ContextSnapshot]:
+    def capture_async(self, expected_hwnd: int | None = None) -> concurrent.futures.Future[ContextSnapshot]:
         """在按下快捷键瞬间异步采集当前窗口上下文（不阻塞录音启动）。"""
         fut: concurrent.futures.Future[ContextSnapshot] = concurrent.futures.Future()
-        if not self.enabled:
-            fut.set_result(ContextSnapshot())
+        if not self.enabled or self._stopped:
+            fut.set_result(ContextSnapshot(blocked_by_privacy=True))
             return fut
 
+        expected = int(user32.GetForegroundWindow() or 0) if expected_hwnd is None else expected_hwnd
+        if not expected:
+            fut.set_result(ContextSnapshot(blocked_by_privacy=True))
+            return fut
         # 若未开启 UIA，则仅用前台窗口标题 + 近期语音记忆，微秒级返回
         if not self.read_uia:
-            fut.set_result(self._capture_non_uia_snapshot())
+            fut.set_result(self._capture_non_uia_snapshot(expected))
             return fut
 
         self._ensure_worker_started()
-        self._task_queue.put(("capture", fut))
+        with self._lock:
+            if self._stopped:
+                fut.set_result(ContextSnapshot(blocked_by_privacy=True))
+            else:
+                self._task_queue.put((expected, fut))
         return fut
 
-    def _capture_non_uia_snapshot(self) -> ContextSnapshot:
+    def _capture_non_uia_snapshot(self, expected: int) -> ContextSnapshot:
         t0 = time.monotonic()
-        _, title, proc_name = get_foreground_window_info()
+        hwnd, title, proc_name = get_foreground_window_info()
+        if hwnd != expected or not self.enabled:
+            return ContextSnapshot(blocked_by_privacy=True)
         if is_privacy_blocked(title, proc_name, self.privacy_blacklist):
             return ContextSnapshot(
                 window_title=title,
@@ -395,6 +435,39 @@ class ContextReader:
             snap.recent_history = self.memory.get_recent(snap.window_key)
         snap.elapsed_ms = (time.monotonic() - t0) * 1000.0
         return snap
+
+    def matches_capture(self, expected: int, snapshot: ContextSnapshot | None, timeout: float = 0.2) -> bool:
+        """额外识别共用原生句柄的不同编辑框。缺少 UIA 标识时沿用原生窗口核对。"""
+        if snapshot is None:
+            return True
+        if snapshot.password_field:
+            return False
+        if not snapshot.focus_id:
+            return True
+        check = _FocusCheck(expected, snapshot.focus_id)
+        with self._lock:
+            if (not expected or self._stopped or not self.enabled or not self.read_uia
+                    or self._worker is None or not self._worker.is_alive()):
+                return False
+            self._task_queue.put(check)
+        try:
+            return check.result.result(timeout=timeout)
+        except (concurrent.futures.TimeoutError, concurrent.futures.CancelledError):
+            check.result.cancel()
+            return False
+
+    def _check_focus(self, uia: object | None, check: _FocusCheck) -> bool:
+        # 只比较标识与密码属性，不再遍历文字，也不在打开系统剪贴板时等待 UIA。
+        if (not self.enabled or not self.read_uia or self._stopped or uia is None
+                or int(user32.GetForegroundWindow() or 0) != check.hwnd):
+            return False
+        try:
+            element = uia.GetFocusedElement()  # type: ignore[attr-defined]
+            return (element is not None and not element.CurrentIsPassword
+                    and _runtime_id(element) == check.focus_id
+                    and int(user32.GetForegroundWindow() or 0) == check.hwnd)
+        except Exception:
+            return False
 
     # ---- 专用 COM STA 线程（避免任何跨线程 COM 公寓错误） ----
 
@@ -425,15 +498,21 @@ class ContextReader:
                 task = self._task_queue.get()
                 if task is None:
                     break
-                _, fut = task
-                if fut is None or fut.done():
+                if isinstance(task, _FocusCheck):
+                    if task.result.set_running_or_notify_cancel():
+                        task.result.set_result(self._check_focus(uia, task))
+                    continue
+                expected, fut = task
+                if not fut.set_running_or_notify_cancel():
                     continue
                 try:
-                    snap = self._perform_capture(uia, uia_mod)
-                    fut.set_result(snap)
-                except Exception as exc:
-                    logger.debug("采集窗口上下文异常: %s", exc)
-                    fut.set_result(self._capture_non_uia_snapshot())
+                    snap = self._perform_capture(uia, uia_mod, expected)
+                    if not self.enabled or expected != int(user32.GetForegroundWindow() or 0):
+                        snap = ContextSnapshot(blocked_by_privacy=True)
+                except Exception:
+                    logger.debug("采集窗口上下文失败，本次不使用上下文")
+                    snap = ContextSnapshot(blocked_by_privacy=True)
+                fut.set_result(snap)
         finally:
             uia = None
             if com_initialized:
@@ -444,12 +523,14 @@ class ContextReader:
                 except Exception:
                     pass
 
-    def _perform_capture(self, uia: object | None, uia_mod: object | None) -> ContextSnapshot:
+    def _perform_capture(self, uia: object | None, uia_mod: object | None, expected: int) -> ContextSnapshot:
         t0 = time.monotonic()
         hwnd, title, proc_name = get_foreground_window_info()
 
+        if not self.enabled or self._stopped or hwnd != expected:
+            return ContextSnapshot(blocked_by_privacy=True)
         if is_privacy_blocked(title, proc_name, self.privacy_blacklist):
-            logger.info("当前窗口命中隐私黑名单，跳过上下文读取 (%s / %s)", proc_name, title[:30])
+            logger.info("当前窗口命中隐私黑名单，跳过上下文读取")
             return ContextSnapshot(
                 window_title=title,
                 process_name=proc_name,
@@ -473,10 +554,14 @@ class ContextReader:
                     if bool(focused.CurrentIsPassword):
                         logger.info("检测到密码输入框，跳过上下文读取")
                         snap.blocked_by_privacy = True
+                        snap.password_field = True
                         snap.elapsed_ms = (time.monotonic() - t0) * 1000.0
                         return snap
                 except Exception:
-                    pass
+                    # 无法确认是否为密码输入框时，不读取任何内容。
+                    return ContextSnapshot(blocked_by_privacy=True)
+
+                snap.focus_id = _runtime_id(focused)
 
                 # 1. 读取当前焦点输入框草稿（光标附近或末尾）
                 draft = self._read_element_text(focused, uia_mod, max_chars=260)
@@ -500,9 +585,8 @@ class ContextReader:
 
         snap.elapsed_ms = (time.monotonic() - t0) * 1000.0
         logger.debug(
-            "上下文采集完成 (%.1fms): title=%r draft=%d字 dialog=%d字 history=%d条",
+            "上下文采集完成 (%.1fms): draft=%d字 dialog=%d字 history=%d条",
             snap.elapsed_ms,
-            snap.window_title[:24],
             len(snap.draft_text),
             len(snap.dialog_text),
             len(snap.recent_history),
@@ -634,7 +718,7 @@ class ContextReader:
 
             visited_nodes += 1
             try:
-                if bool(root_node.CurrentIsOffscreen):  # type: ignore[attr-defined]
+                if bool(root_node.CurrentIsPassword) or bool(root_node.CurrentIsOffscreen):  # type: ignore[attr-defined]
                     return
                 ctype = int(root_node.CurrentControlType)  # type: ignore[attr-defined]
                 if ctype in _SKIP_CONTROL_TYPES:

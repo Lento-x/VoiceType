@@ -94,6 +94,38 @@ class TestConfigManager(unittest.TestCase):
             cm2 = ConfigManager(config_path=cfg_path, env_path=env_path)
             self.assertEqual(cm2.provider, "gemini")
 
+    def test_reload_drops_removed_dotenv_and_preserves_process_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "DASHSCOPE_API_KEY": "inherited", "GOOGLE_API_KEY": "", "GEMINI_API_KEY": "",
+        }):
+            folder = Path(tmp)
+            env_path = folder / ".env"
+            env_path.write_text("BAILIAN_API_KEY=local\nGEMINI_API_KEY=once\nCUSTOM_TEST_KEY=mykey\n", encoding="utf-8-sig")
+            cm = ConfigManager(folder / "config.yaml")
+            self.assertEqual(cm.get_api_key("bailian"), "local")
+            self.assertEqual(cm.resolve_api_key("${CUSTOM_TEST_KEY}", ()), "mykey")
+            self.assertEqual(cm.get_api_key("gemini"), "once")
+            self.assertEqual(os.environ["GEMINI_API_KEY"], "")
+            env_path.unlink()
+            cm.load()
+            self.assertEqual(cm.get_api_key("gemini"), "")
+            self.assertEqual(cm.get_api_key("bailian"), "inherited")
+
+    def test_bad_dotenv_does_not_replace_last_valid_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            env_path = base / ".env"
+            env_path.write_text("DEEPSEEK_API_KEY=local", encoding="utf-8")
+            cm = ConfigManager(base / "config.yaml", env_path)
+            env_path.write_bytes(b"\xffbroken")
+            cm.load()
+            self.assertIn(".env", cm.load_error)
+            self.assertEqual(cm.get_api_key("deepseek"), "local")
+            env_path.write_text("DEEPSEEK_API_KEY=replaced", encoding="utf-8")
+            cm.load()
+            self.assertFalse(cm.load_error)
+            self.assertEqual(cm.get_api_key("deepseek"), "replaced")
+
     def test_resolve_secret_variants(self) -> None:
         with patch.dict(os.environ, {"TEST_SECRET_KEY": "env-val-123"}, clear=False):
             self.assertEqual(resolve_secret("literal-key", ("TEST_SECRET_KEY",)), "literal-key")
@@ -386,11 +418,15 @@ class TestTranscribers(unittest.TestCase):
 
 
 class TestWindowsPlatformSpecifics(unittest.TestCase):
+    private_clipboard = False
+
     def test_sendinput_struct_size_matches_win32_abi(self) -> None:
         expected = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
         self.assertEqual(ctypes.sizeof(clipboard_paste.INPUT), expected)
 
     def test_clipboard_backup_write_and_restore(self) -> None:
+        if not self.private_clipboard:
+            self.skipTest("No isolated clipboard available")
         original_snapshot = clipboard_paste.backup_clipboard()
         try:
             sentinel = "VoiceType_剪贴板恢复测试_12345"
@@ -489,6 +525,7 @@ class TestWindowsPlatformSpecifics(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.yaml"
             env_path = Path(tmp) / ".env"
+            env_path.touch()
             cm = ConfigManager(config_path=cfg_path, env_path=env_path)
             saved_flag = {"called": False}
 
@@ -496,12 +533,14 @@ class TestWindowsPlatformSpecifics(unittest.TestCase):
             root.withdraw()
             try:
                 sw = SettingsWindow(
+                    catalog_loader=None,
                     root=root,
                     config_manager=cm,
                     on_saved=lambda: saved_flag.__setitem__("called", True),
                     icon_image_factory=create_tray_icon_image,
                 )
                 sw.open()
+                root.update()  # 先让 Tk 完成布局和首次绘制，也适用于无交互测试桌面
                 sw._pick_provider("deepseek")
                 sw._deepseek_key_var.set("sk-gui-saved-test")
                 sw._hotkey_var.set("f2")

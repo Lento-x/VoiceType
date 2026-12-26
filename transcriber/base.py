@@ -25,6 +25,19 @@ class TranscriptionRequest:
     always_polish_with_context: bool = True
 
 
+def provider_error(service: str, exc: Exception) -> TranscriptionError:
+    """保留可采取行动的状态信息，避免把响应正文、密钥或请求地址放进日志和通知。"""
+    code = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    code = code or getattr(exc, "code", None)
+    if isinstance(code, int) and 100 <= code <= 599:
+        hint = {
+            401: "请检查密钥", 403: "请检查模型权限", 404: "请检查接口地址和模型名",
+            413: "请缩短录音时长", 429: "请检查额度或稍后重试",
+        }.get(code, "请稍后重试")
+        return TranscriptionError(f"{service} 请求失败（HTTP {code}），{hint}")
+    return TranscriptionError(f"{service} 请求失败（{type(exc).__name__}），请检查网络和接口设置")
+
+
 def guess_audio_mime_type(audio_path: Path) -> str:
     """根据文件扩展名推断标准音频 MIME 类型。"""
     ext = audio_path.suffix.lower()

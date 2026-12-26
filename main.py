@@ -12,7 +12,7 @@ import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from clipboard_paste import paste_text_safely
+from clipboard_paste import focused_control, foreground_window, paste_text_safely, set_clipboard_text
 from config import ConfigManager, get_app_dir
 from context_reader import ContextReader, ContextSnapshot
 from hotkey import HoldHotkeyListener
@@ -22,7 +22,6 @@ from startup import is_autostart_enabled, set_autostart
 from transcriber import Transcriber, TranscriptionError, TranscriptionRequest, create_transcriber
 from ui import (
     MODE_LABELS,
-    PROVIDER_LABELS,
     SoundFeedback,
     StatusCapsule,
     TrayManager,
@@ -98,6 +97,17 @@ class VoiceTypeApp:
     def __init__(self) -> None:
         self.config = ConfigManager()
         self._state_lock = threading.Lock()
+        self._capture_lock = threading.RLock()
+        self._capture_number = 0
+        self._selected_provider = ""
+        self._destination_revision = 0
+        self._capture_revision = self._last_revision = -1
+        self._capture_target = 0
+        self._last_target = 0
+        self._capture_focus = 0
+        self._last_focus = 0
+        self._last_wav_id: tuple[Path, int, int] | None = None
+        self._pending_text = ""
         self._busy_transcribing = False
         self._shutting_down = False
         self._transcriber: Transcriber | None = None
@@ -141,7 +151,6 @@ class VoiceTypeApp:
             device=audio_cfg.get("device"),
             max_duration_seconds=float(self.config.data.get("max_duration_seconds", 120)),
             on_level=self.capsule.update_level,
-            on_max_duration=self._handle_hotkey_release,
         )
 
         self.hotkey_listener = HoldHotkeyListener(
@@ -155,35 +164,64 @@ class VoiceTypeApp:
             root=self.capsule.root,
             config_manager=self.config,
             on_saved=self._reload_config,
-            on_preview_capsule=self.capsule.preview_demo,
+            on_preview_capsule=lambda: self.capsule.preview_demo(**self.settings_window.draft_appearance()),
             icon_image_factory=create_tray_icon_image,
         )
 
         self.tray = TrayManager(
             get_provider=lambda: self.config.provider,
+            get_provider_labels=self.config.provider_labels,
             get_mode=lambda: self.config.mode,
             get_hotkey=lambda: str(self.config.data.get("hotkey", "alt_r")),
             has_cached_audio=self._has_cached_audio,
             on_open_settings=self._open_settings_window,
-            on_switch_provider=self._switch_provider,
-            on_switch_mode=self._switch_mode,
+            on_switch_provider=lambda value: self._queue_setting_change(self._switch_provider, value),
+            on_switch_mode=lambda value: self._queue_setting_change(self._switch_mode, value),
             on_retry_last=self._retry_last_transcription,
             on_open_config=self._open_config_file,
-            on_reload_config=self._reload_config,
+            on_reload_config=lambda: self._queue_setting_change(self._reload_config),
             on_exit=self.shutdown,
             get_autostart=is_autostart_enabled,
             on_toggle_autostart=self._toggle_autostart,
             get_context_enabled=lambda: bool(self.config.context_config.get("enabled", True)),
-            on_toggle_context=self._toggle_context,
+            on_toggle_context=lambda: self._queue_setting_change(self._toggle_context),
+            has_pending_text=lambda: bool(self._pending_text),
+            on_copy_pending=self._copy_pending,
         )
 
         self._rebuild_transcriber()
 
     # ---- 后端与配置管理 ----
 
+    def _queue_setting_change(self, change, *args) -> None:
+        # 托盘和设置窗口在同一线程提交配置，不能同时替换同一个文件。
+        def apply_change() -> None:
+            if self._shutting_down:
+                return
+            try:
+                change(*args)
+            except (OSError, ValueError) as exc:
+                self.tray.notify(f"设置未保存，{exc}")
+        self.capsule.run_on_main_thread(apply_change)
+
     def _rebuild_transcriber(self) -> None:
         with self._state_lock:
-            self._transcriber = create_transcriber(self.config)
+            previous = self._transcriber
+            try:
+                self._transcriber = create_transcriber(self.config)
+            except (ValueError, TranscriptionError):
+                self._transcriber = None
+                logger.warning("当前转写服务的配置无效，请打开设置检查。")
+            if (self._selected_provider != self.config.provider or
+                    any(getattr(previous, name, None) != getattr(self._transcriber, name, None)
+                        for name in ("api_key", "base_url", "audio_mode", "asr_endpoint"))):
+                self._selected_provider = self.config.provider
+                self._destination_revision += 1
+                self._last_context_snapshot = None
+                self._last_context_text = ""
+                self.context_reader.memory.clear()
+            if self._transcriber is None:
+                return
             logger.info(
                 "已就绪转写后端: provider=%s, mode=%s, hotkey=%s, context=%s",
                 self.config.provider,
@@ -193,16 +231,34 @@ class VoiceTypeApp:
             )
 
     def _has_cached_audio(self) -> bool:
-        path = self.config.last_recording_path
-        return path.exists() and path.stat().st_size > 44
+        try:
+            return self.config.last_recording_path.stat().st_size > 44
+        except OSError:
+            return False
+
+    def _copy_pending(self) -> None:
+        with self._state_lock:
+            pending = self._pending_text
+        if not pending or self._shutting_down:
+            return
+        try:
+            set_clipboard_text(pending, bool(self.config.data.get("exclude_from_clipboard_history", True)))
+        except Exception:
+            self.tray.notify("剪贴板暂时不可用，转写仍可从托盘复制。")
+            return
+        with self._state_lock:
+            if self._pending_text == pending:
+                self._pending_text = ""
+        self.tray.refresh_menu()
+        self.tray.notify("已复制转写文本，可在目标窗口粘贴。")
 
     def _switch_provider(self, provider_name: str) -> None:
-        if provider_name == self.config.provider:
+        if provider_name == self.config.provider or provider_name not in self.config.provider_labels():
             return
         self.config.update_top_level_field("provider", provider_name)
         self._rebuild_transcriber()
         self.tray.refresh_menu()
-        label = PROVIDER_LABELS.get(provider_name, provider_name)
+        label = self.config.provider_labels().get(provider_name, provider_name)
         if not self.config.get_api_key(provider_name):
             self.tray.notify(f"已切换至 {label}，但尚未检测到该平台的 API Key，已为你打开设置窗口。")
             self._open_settings_window()
@@ -229,13 +285,27 @@ class VoiceTypeApp:
         ctx_cfg = self.config.data.setdefault("context", {})
         new_val = not bool(ctx_cfg.get("enabled", True))
         ctx_cfg["enabled"] = new_val
-        self.config.save()
+        try:
+            self.config.save()
+        except Exception:
+            ctx_cfg["enabled"] = not new_val
+            raise
         self._apply_context_settings()
         self.tray.refresh_menu()
         self.tray.notify("已开启上下文同音纠偏" if new_val else "已关闭上下文同音纠偏")
 
     def _apply_context_settings(self) -> None:
         ctx_cfg = self.config.context_config
+        policy_changed = (ctx_cfg.get("privacy_blacklist") != self.context_reader.privacy_blacklist or
+                          ctx_cfg.get("max_chars") != self.context_reader.max_chars)
+        if (policy_changed or not ctx_cfg.get("enabled") or not ctx_cfg.get("read_uia")
+                or not ctx_cfg.get("use_session_memory")):
+            with self._state_lock:
+                if self._pending_ctx_future is not None:
+                    self._pending_ctx_future.cancel()
+                self._last_context_text = ""
+                self._last_context_snapshot = None
+                self._pending_ctx_future = None
         self.context_reader.update_settings(
             enabled=bool(ctx_cfg.get("enabled", True)),
             read_uia=bool(ctx_cfg.get("read_uia", True)),
@@ -257,6 +327,9 @@ class VoiceTypeApp:
     def _reload_config(self) -> None:
         try:
             self.config.load()
+            if self.config.load_error:
+                self.tray.notify(self.config.load_error)
+                return
             self._rebuild_transcriber()
             self._apply_context_settings()
 
@@ -292,7 +365,7 @@ class VoiceTypeApp:
             )
             self.tray.refresh_menu()
             self.tray.notify(
-                f"设置已生效：{PROVIDER_LABELS.get(self.config.provider, self.config.provider)} · "
+                f"设置已生效：{self.config.provider_labels().get(self.config.provider, self.config.provider)} · "
                 f"{MODE_LABELS.get(self.config.mode, self.config.mode)} | 快捷键 {self.config.data.get('hotkey')}"
             )
         except Exception as exc:
@@ -302,12 +375,21 @@ class VoiceTypeApp:
     # ---- 核心交互流程：按住录音 + 后台抓上下文 -> 批处理转写 -> 自动上屏 ----
 
     def _handle_hotkey_press(self) -> None:
+        with self._capture_lock:
+            self._begin_capture()
+
+    def _begin_capture(self) -> None:
         with self._state_lock:
             if self._shutting_down or self._busy_transcribing or self.recorder.is_recording:
                 return
+            self._capture_revision = self._destination_revision
 
         try:
-            started = self.recorder.start()
+            self._capture_number += 1
+            number = self._capture_number
+            self._capture_target = foreground_window()
+            self._capture_focus = focused_control(self._capture_target)
+            started = self.recorder.start(on_max_duration=lambda: self._handle_hotkey_release(number))
         except Exception as exc:
             logger.error("启动录音失败: %s", exc)
             self.sound.play_error()
@@ -321,14 +403,15 @@ class VoiceTypeApp:
             self.tray.set_state("listening")
 
             # 在用户说话期间后台静默读取上下文，几乎零额外延迟
-            ctx_future = self.context_reader.capture_async()
+            ctx_future = self.context_reader.capture_async(self._capture_target)
             with self._state_lock:
                 self._pending_ctx_future = ctx_future
 
             def _on_ctx_ready(fut: concurrent.futures.Future[ContextSnapshot]) -> None:
                 try:
                     snap = fut.result()
-                    if self.recorder.is_recording and not snap.blocked_by_privacy:
+                    if (self._pending_ctx_future is fut and self.recorder.is_recording
+                            and not snap.blocked_by_privacy and self.context_reader.enabled):
                         if snap.dialog_text or snap.draft_text or snap.recent_history:
                             self.capsule.update_sub_text("上下文")
                 except Exception:
@@ -336,19 +419,34 @@ class VoiceTypeApp:
 
             ctx_future.add_done_callback(_on_ctx_ready)
 
-    def _handle_hotkey_release(self) -> None:
-        if not self.recorder.is_recording:
+    def _handle_hotkey_release(self, number: int | None = None) -> None:
+        with self._capture_lock:
+            if number is not None and number != self._capture_number:
+                return
+            self._finish_capture()
+
+    def _finish_capture(self) -> None:
+        if self._shutting_down or not self.recorder.is_recording:
             return
 
         min_dur = float(self.config.data.get("min_duration_seconds", 0.4))
-        output_path = self.config.last_recording_path
-        result = self.recorder.stop(output_path=output_path, min_duration_seconds=min_dur)
+        try:
+            result = self.recorder.stop(output_path=self.config.last_recording_path, min_duration_seconds=min_dur)
+        except Exception:
+            self.recorder.abort()
+            self._pending_ctx_future = None
+            self.tray.set_state("idle")
+            self.capsule.show_error("录音保存失败")
+            logger.exception("结束录音失败")
+            return
 
         with self._state_lock:
             ctx_future = self._pending_ctx_future
             self._pending_ctx_future = None
 
         if not result.saved or result.audio_path is None:
+            if ctx_future is not None:
+                ctx_future.cancel()
             self.capsule.hide()
             self.tray.set_state("idle")
             if result.reason == "error" and result.error:
@@ -359,7 +457,7 @@ class VoiceTypeApp:
         # 取出刚才后台采集好的上下文（通常早已完成，最多宽限 0.15s）
         snapshot: ContextSnapshot | None = None
         context_text = ""
-        if ctx_future is not None:
+        if ctx_future is not None and self.context_reader.enabled:
             try:
                 snapshot = ctx_future.result(timeout=0.15)
                 max_chars = int(self.config.context_config.get("max_chars", 600))
@@ -369,31 +467,58 @@ class VoiceTypeApp:
                 context_text = ""
 
         with self._state_lock:
+            self._last_revision = self._capture_revision
+            if self._last_revision != self._destination_revision:
+                snapshot, context_text = None, ""
             self._last_context_snapshot = snapshot
             self._last_context_text = context_text
+            self._last_target = self._capture_target
+            self._last_focus = self._capture_focus
+            self._last_wav_id = self._wav_id(result.audio_path)
 
         self.sound.play_stop()
-        self._start_transcription_task(result.audio_path, context_text=context_text, snapshot=snapshot)
+        self._start_transcription_task(result.audio_path, context_text, snapshot, self._capture_target,
+                                       self._capture_focus, self._capture_revision)
+
+    @staticmethod
+    def _wav_id(path: Path) -> tuple[Path, int, int] | None:
+        try:
+            stat = path.stat()
+            return path, stat.st_mtime_ns, stat.st_size
+        except OSError:
+            return None
 
     def _retry_last_transcription(self) -> None:
-        audio_path = self.config.last_recording_path
+        with self._capture_lock:
+            self._retry_cached()
+
+    def _retry_cached(self) -> None:
         if not self._has_cached_audio():
             self.tray.notify("暂无可重试的录音缓存。")
             return
         if self.recorder.is_recording or self._busy_transcribing:
             self.tray.notify("当前正在录音或转写中，请稍后再试。")
             return
+        audio_path = self.config.last_recording_path
         logger.info("手动触发重试上次转写: %s", audio_path)
         with self._state_lock:
-            ctx_text = self._last_context_text
-            snap = self._last_context_snapshot
-        self._start_transcription_task(audio_path, context_text=ctx_text, snapshot=snap)
+            revision = self._destination_revision
+            same_wav = (revision == self._last_revision and self._last_wav_id is not None
+                        and self._wav_id(audio_path) == self._last_wav_id)
+            snap = self._last_context_snapshot if same_wav and self.context_reader.enabled else None
+            ctx_text = self._last_context_text if snap is not None else ""
+            target = self._last_target if same_wav else 0
+            focus = self._last_focus if same_wav else 0
+        self._start_transcription_task(audio_path, ctx_text, snap, target, focus, revision)
 
     def _start_transcription_task(
         self,
         audio_path: Path,
         context_text: str = "",
         snapshot: ContextSnapshot | None = None,
+        target_hwnd: int = 0,
+        target_focus: int = 0,
+        revision: int | None = None,
     ) -> None:
         with self._state_lock:
             if self._busy_transcribing or self._shutting_down:
@@ -406,20 +531,31 @@ class VoiceTypeApp:
 
         worker = threading.Thread(
             target=self._transcription_worker,
-            args=(audio_path, context_text, snapshot),
+            args=(audio_path, context_text, snapshot, target_hwnd, target_focus, revision),
             name="TranscribeWorker",
             daemon=True,
         )
-        worker.start()
+        try:
+            worker.start()
+        except RuntimeError:
+            with self._state_lock:
+                self._busy_transcribing = False
+            self.capsule.show_error("无法开始转写")
+            self.tray.set_state("idle")
 
     def _transcription_worker(
         self,
         audio_path: Path,
         context_text: str,
         snapshot: ContextSnapshot | None,
+        target_hwnd: int = 0,
+        target_focus: int = 0,
+        revision: int | None = None,
     ) -> None:
         try:
             with self._state_lock:
+                if revision is not None and revision != self._destination_revision:
+                    raise TranscriptionError("录音期间更换了供应商或账号，尚未上传录音。请确认托盘中的当前供应商。")
                 transcriber = self._transcriber or create_transcriber(self.config)
 
             ctx_cfg = self.config.context_config
@@ -433,38 +569,58 @@ class VoiceTypeApp:
                 always_polish_with_context=bool(ctx_cfg.get("always_polish_with_context", True)),
             )
             text = transcriber.transcribe(req)
+            if self._shutting_down:
+                return
 
             if not text:
                 logger.info("转写结果为空（可能是纯静音片段）")
                 self.capsule.hide()
                 return
 
-            logger.info("转写成功 (%d 字符, ctx=%d字): %s", len(text), len(context_text), text[:80])
+            logger.info("转写成功 (%d 字符, ctx=%d字)", len(text), len(req.context_text))
             restore_delay = float(self.config.data.get("clipboard_restore_delay", 0.3))
             exclude_hist = bool(self.config.data.get("exclude_from_clipboard_history", True))
-            paste_text_safely(
-                text=text,
-                restore_delay=restore_delay,
-                exclude_from_history=exclude_hist,
-            )
+            try:
+                pasted = self.context_reader.matches_capture(target_hwnd, snapshot) and paste_text_safely(
+                    text=text, restore_delay=restore_delay, exclude_from_history=exclude_hist,
+                    target_hwnd=target_hwnd, target_focus=target_focus, cancelled=lambda: self._shutting_down,
+                )
+            except Exception as exc:
+                logger.warning("自动粘贴未完成 (%s)", type(exc).__name__)
+                pasted = False
+            if self._shutting_down:
+                return
+            if not pasted:
+                with self._state_lock:
+                    self._pending_text = text
+                self.capsule.show_error("请从托盘复制")
+                self.tray.notify("转写已完成，未能安全粘贴。请在托盘菜单选择“复制未上屏的转写”。")
+                return
             # 写入短期滚动记忆，供下一句上下文纠偏使用
-            self.context_reader.record_transcription(snapshot, text)
+            with self._state_lock:
+                if revision is None or revision == self._destination_revision:
+                    self.context_reader.record_transcription(snapshot, text)
             self.capsule.show_success("已上屏", auto_hide_ms=650)
 
         except TranscriptionError as exc:
+            if self._shutting_down:
+                return
             logger.error("语音转写失败: %s", exc)
             self.sound.play_error()
             self.capsule.show_error("转写失败")
             self.tray.notify(f"转写失败（音频已保留，可在托盘菜单重试）：\n{exc}")
         except Exception as exc:
-            logger.exception("转写或自动粘贴阶段发生未预期异常")
+            if self._shutting_down:
+                return
+            logger.error("转写或自动粘贴阶段发生未预期异常 (%s)", type(exc).__name__)
             self.sound.play_error()
             self.capsule.show_error("转写异常")
-            self.tray.notify(f"处理异常（音频已保留，可在托盘菜单重试）：\n{exc}")
+            self.tray.notify("处理异常，音频已保留。请检查配置，或在托盘菜单中重试。")
         finally:
             with self._state_lock:
                 self._busy_transcribing = False
-            self.tray.set_state("idle")
+            if not self._shutting_down:
+                self.tray.set_state("idle")
 
     # ---- 启动与优雅退出 ----
 
@@ -473,9 +629,13 @@ class VoiceTypeApp:
         self.hotkey_listener.start()
 
         def _startup_hint() -> None:
-            prov_label = PROVIDER_LABELS.get(self.config.provider, self.config.provider)
+            if self._shutting_down:
+                return
+            prov_label = self.config.provider_labels().get(self.config.provider, "请重新选择供应商")
             hotkey = self.config.data.get("hotkey", "alt_r")
-            if not self.config.get_api_key():
+            if self.config.load_error:
+                self.tray.notify(self.config.load_error)
+            elif not self.config.get_api_key():
                 self.tray.notify(
                     f"未检测到 {prov_label} API Key，已为你打开设置窗口，请填入密钥并点击保存。"
                 )
@@ -491,6 +651,7 @@ class VoiceTypeApp:
             if self._shutting_down:
                 return
             self._shutting_down = True
+            self._pending_text = ""
 
         logger.info("正在退出 VoiceType...")
         for action in (
@@ -507,7 +668,29 @@ class VoiceTypeApp:
         self.capsule.stop()
 
 
+def _installation_check() -> int:
+    """离线核对单文件包的运行依赖，不读用户设置、不启动监听、托盘、录音或网络。"""
+    import tkinter
+    import certifi
+    import sounddevice
+    from config import get_bundle_dir
+    from hotkey import parse_hotkey_spec
+
+    if not (get_bundle_dir() / "config.example.yaml").is_file() or not Path(certifi.where()).is_file():
+        return 2
+    if not tkinter.Tcl().eval("info patchlevel") or not sounddevice.get_portaudio_version()[0]:
+        return 3
+    if not parse_hotkey_spec("alt_r") or create_tray_icon_image("idle").size != (64, 64):
+        return 4
+    return 0
+
+
 def main() -> int:
+    if sys.argv[1:] == ["--self-test"]:
+        try:
+            return _installation_check()
+        except Exception:
+            return 1
     enable_dpi_awareness()
     setup_logging()
 
