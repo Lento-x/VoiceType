@@ -78,6 +78,7 @@ internal fun VoiceTypeRootScreen(repo: SettingsRepository, drafts: VoiceTypeDraf
     val connected by VoiceTypeAccessibilityService.isConnected.collectAsStateWithLifecycle()
     val listener by VoiceTypeNotificationKeepAliveService.isConnected.collectAsStateWithLifecycle()
     val lastNote by VoiceTypeEngine.lastStatusNote.collectAsStateWithLifecycle()
+    CompletedRecordingDialog()
     val logs by AppDiagnostics.logs.collectAsStateWithLifecycle()
     val records by TranscriptionHistory.records.collectAsStateWithLifecycle()
     var permissions by remember { mutableStateOf(PermissionHelper.inspect(context)) }

@@ -460,10 +460,13 @@ class AudioAndShortcutTest(TemporaryProject):
         callback(np.ones((16000, 1), dtype=np.int16), 16000, None, None)
         rec.update_settings(48000, 2)
         rec._start_time -= 1
-        result = rec.stop(self.wav)
+        previous = self.wav.read_bytes()
+        target = self.directory / "next.wav"
+        result = rec.stop(target)
         stream.return_value.close.assert_called_once()
         self.assertTrue(result.saved)
-        with wave.open(str(self.wav)) as f:
+        self.assertEqual(self.wav.read_bytes(), previous)
+        with wave.open(str(target)) as f:
             self.assertEqual((f.getframerate(), f.getnchannels(), f.getnframes()), (16000, 1, 16000))
         self.assertTrue(rec.start())
         callback(np.ones((16000, 1), dtype=np.int16), 16000, None, None)
@@ -481,8 +484,13 @@ class AudioAndShortcutTest(TemporaryProject):
 
     def test_wav_failure_retains_cache_and_deletes_partial_file(self):
         original = self.wav.read_bytes()
-        with patch("recorder.os.replace", side_effect=OSError()), self.assertRaises(OSError):
+        with self.assertRaises(FileExistsError):
             AudioRecorder._write_wav_atomic(self.wav, np.zeros((16000, 1)), 16000, 1)
+        target = self.directory / "next.wav"
+        with patch("recorder.os.rename", side_effect=OSError()), self.assertRaises(OSError):
+            AudioRecorder._write_wav_atomic(target, np.zeros((16000, 1)), 16000, 1)
+        self.assertFalse(target.exists())
+        self.assertFalse(target.with_suffix(".wav.tmp").exists())
         self.assertEqual(self.wav.read_bytes(), original)
         self.assertFalse(self.wav.with_suffix(".wav.tmp").exists())
 
@@ -644,7 +652,10 @@ class ContextAndDeliveryTest(TemporaryProject):
                         app._start_transcription_task.assert_not_called()
                     else:
                         app._start_transcription_task.assert_called_once()
-                        with wave.open(str(self.wav)) as wav:
+                        saved = app._start_transcription_task.call_args.args[0]
+                        self.assertNotEqual(self.wav, saved)
+                        self.assertEqual(self.wav.read_bytes(), before)
+                        with wave.open(str(saved)) as wav:
                             self.assertEqual(wav.getnframes(), count)
         self.assertEqual(12, app._capture_number)
 

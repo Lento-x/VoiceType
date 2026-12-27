@@ -21,7 +21,7 @@ from provider_catalog import BUILTINS, custom_profiles
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "2.0.3"
+APP_VERSION = "2.0.4"
 DEFAULT_CUE_VOLUME = 0.20
 VALID_PROVIDERS = ("bailian", "gemini", "deepseek")
 VALID_MODES = ("smart", "verbatim")
@@ -50,7 +50,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "mouse_hotkey": "",
     "suppress_mouse_hotkey": True,
     "min_duration_seconds": 0.4,
-    "max_duration_seconds": 120,
+    "max_duration_seconds": 600,
+    "recording_defaults_version": 2,
     "clipboard_restore_delay": 0.3,
     "exclude_from_clipboard_history": True,
     "temp_dir": "temp",
@@ -271,6 +272,10 @@ class ConfigManager:
                 raise ValueError("配置根节点必须是字典")
             data = _deep_merge(DEFAULT_CONFIG, parsed or {})
             _normalize(data, DEFAULT_CONFIG)
+            # Older releases shipped a two-minute stop timer. Only migrate that
+            # default. Saving settings persists the marker so 120 can be chosen again.
+            if "recording_defaults_version" not in (parsed or {}) and data["max_duration_seconds"] == 120:
+                data["max_duration_seconds"] = DEFAULT_CONFIG["max_duration_seconds"]
         except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
             self.load_error = "无法读取 config.yaml，请检查文件格式后重新加载。"
             logger.error("读取配置文件失败，保留上次有效设置 (%s)", type(exc).__name__)
@@ -367,7 +372,6 @@ class ConfigManager:
     def temp_dir(self) -> Path:
         raw_temp = Path(str(self.data.get("temp_dir", "temp")))
         path = raw_temp if raw_temp.is_absolute() else (self.app_dir / raw_temp)
-        path.mkdir(parents=True, exist_ok=True)
         return path
 
     @property

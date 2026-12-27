@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -23,6 +24,7 @@ class TranscriptionRequest:
     custom_vocabulary: list[str] = field(default_factory=list)
     context_text: str = ""
     always_polish_with_context: bool = True
+    progress: Callable[[int, int], None] | None = None
 
 
 def provider_error(service: str, exc: Exception) -> TranscriptionError:
@@ -31,11 +33,26 @@ def provider_error(service: str, exc: Exception) -> TranscriptionError:
     code = code or getattr(exc, "code", None)
     if isinstance(code, int) and 100 <= code <= 599:
         hint = {
-            401: "请检查密钥", 403: "请检查模型权限", 404: "请检查接口地址和模型名",
-            413: "请缩短录音时长", 429: "请检查额度或稍后重试",
-        }.get(code, "请稍后重试")
+            400: "服务拒绝了请求，请检查音频格式、时长、接口和模型",
+            401: "密钥无效或已过期，请检查 API 密钥",
+            402: "余额不足，请检查账户余额或充值",
+            403: "访问被拒绝，请检查密钥和模型权限",
+            404: "请检查接口地址和模型名", 405: "接口类型不匹配，请核对地址",
+            408: "上传超时，请检查网络后重试",
+            413: "音频超出供应商的文件大小限制",
+            415: "不支持此音频格式，请检查模型和接口",
+            422: "参数无效，请检查音频格式、时长和模型名",
+            429: "请求过于频繁或额度已用尽，请检查额度后重试",
+            500: "服务内部错误，请稍后重试", 502: "服务网关异常，请稍后重试",
+            503: "服务繁忙，请稍后重试", 504: "服务处理超时，请稍后重试",
+        }.get(code, "请检查供应商接口后重试")
         return TranscriptionError(f"{service} 请求失败（HTTP {code}），{hint}")
-    return TranscriptionError(f"{service} 请求失败（{type(exc).__name__}），请检查网络和接口设置")
+    kind = type(exc).__name__
+    if isinstance(exc, TimeoutError) or "Timeout" in kind:
+        return TranscriptionError(f"{service} 请求超时，请检查网络后重试")
+    if "SSL" in kind or "Certificate" in kind:
+        return TranscriptionError(f"{service} 无法验证安全连接，请检查证书与系统时间")
+    return TranscriptionError(f"{service} 请求失败（{kind}），请检查网络和接口设置")
 
 
 def guess_audio_mime_type(audio_path: Path) -> str:

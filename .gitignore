@@ -22,6 +22,7 @@ config.yaml
 
 # 临时录音缓存与运行日志
 temp/
+recordings/
 logs/
 *.wav
 *.ogg

@@ -68,7 +68,7 @@ class AudioRecorder:
         sample_rate: int = 16000,
         channels: int = 1,
         device: int | str | None = None,
-        max_duration_seconds: float = 120.0,
+        max_duration_seconds: float = 600.0,
         on_level: Callable[[float], None] | None = None,
         on_max_duration: Callable[[], None] | None = None,
         fast_start: bool = True,
@@ -414,16 +414,21 @@ class AudioRecorder:
 
     @staticmethod
     def _write_wav_atomic(output_path: Path, pcm: np.ndarray, rate: int, channels: int) -> None:
-        """以原子替换方式写入 16-bit PCM WAV，避免中断导致旧缓存损坏。"""
+        """先同步完整 WAV，在 Windows 上以不覆盖已有文件的方式发布。"""
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        if output_path.exists():
+            raise FileExistsError("已有同名录音，已保留原文件")
         tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
         pcm_int16 = np.ascontiguousarray(pcm, dtype=np.int16)
         try:
-            with wave.open(str(tmp_path), "wb") as wf:
-                wf.setnchannels(channels)
-                wf.setsampwidth(2)
-                wf.setframerate(rate)
-                wf.writeframes(pcm_int16.tobytes())
-            os.replace(tmp_path, output_path)
+            with tmp_path.open("wb") as stream:
+                with wave.open(stream, "wb") as wf:
+                    wf.setnchannels(channels)
+                    wf.setsampwidth(2)
+                    wf.setframerate(rate)
+                    wf.writeframes(memoryview(pcm_int16).cast("B"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.rename(tmp_path, output_path)
         finally:
             tmp_path.unlink(missing_ok=True)

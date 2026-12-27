@@ -26,7 +26,10 @@ internal class CompatibleTranscriber(
     private val base = providerBase(provider, profile.baseUrl)?.trimEnd('/')
         ?: throw TranscriptionException("请检查自定义供应商的 HTTPS 接口地址")
 
-    override fun transcribe(request: TranscriptionRequest): String {
+    override fun transcribe(request: TranscriptionRequest): String =
+        transcribeInParts(request) { transcribePart(request.copy(audioFile = it)) }
+
+    private fun transcribePart(request: TranscriptionRequest): String {
         val key = profile.apiKey.trim()
         if (key.isEmpty() || key.any { it.code !in 33..126 } || profile.model.isBlank())
             throw TranscriptionException("请检查自定义供应商的密钥和语音模型")
@@ -82,19 +85,12 @@ internal class CompatibleTranscriber(
         try {
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    val hint = when (response.code) {
-                        401, 403 -> "请检查密钥和模型权限"
-                        404, 405 -> "请检查接口地址、类型和模型名"
-                        413 -> "请缩短录音时长"
-                        429 -> "请检查额度或稍后重试"
-                        else -> "请稍后重试"
-                    }
-                    throw TranscriptionException("兼容接口请求失败（HTTP ${response.code}），$hint")
+                    throw httpError("兼容接口", response.code)
                 }
                 return parseResponse(response.body?.string().orEmpty(), "兼容接口")
             }
-        } catch (_: IOException) {
-            throw TranscriptionException("无法访问兼容接口，请检查网络和地址")
+        } catch (e: IOException) {
+            throw TranscriptionException(networkHint(e))
         }
     }
 }

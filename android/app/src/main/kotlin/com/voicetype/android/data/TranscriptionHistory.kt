@@ -44,9 +44,9 @@ object TranscriptionHistory {
         }
     }
 
-    fun record(context: Context, text: String) {
+    fun record(context: Context, text: String): Boolean {
         val clean = text.trim()
-        if (clean.isEmpty()) return
+        if (clean.isEmpty()) return false
         init(context)
         synchronized(lock) {
             val now = System.currentTimeMillis()
@@ -57,7 +57,7 @@ object TranscriptionHistory {
             )
             val updated = (listOf(entry) + _records.value).take(MAX_RECORDS)
             _records.value = updated
-            saveToDisk(updated)
+            return saveToDisk(updated)
         }
     }
 
@@ -96,8 +96,8 @@ object TranscriptionHistory {
         }
     }
 
-    private fun saveToDisk(list: List<TranscriptRecord>) {
-        val file = storageFile ?: return
+    private fun saveToDisk(list: List<TranscriptRecord>): Boolean {
+        val file = storageFile ?: return false
         try {
             val arr = JSONArray()
             for (item in list) {
@@ -110,8 +110,10 @@ object TranscriptionHistory {
                 )
             }
             file.replaceContents { it.write(arr.toString().toByteArray(Charsets.UTF_8)) }
+            return true
         } catch (_: Exception) {
             AppDiagnostics.log("⚠ 转写备份未能写入文件，请在关闭应用前从首页复制")
+            return false
         }
     }
 }

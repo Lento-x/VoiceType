@@ -10,6 +10,7 @@ from google import genai
 
 from provider_catalog import BASE_URLS, normalized_base
 
+from .segments import transcribe_in_parts
 from .base import (
     Transcriber,
     TranscriptionError,
@@ -76,6 +77,11 @@ class GeminiTranscriber(Transcriber):
         return self._client
 
     def transcribe(self, request: TranscriptionRequest) -> str:
+        if not request.audio_path.is_file():
+            raise TranscriptionError("录音文件不存在，可能已移动或删除。")
+        return transcribe_in_parts(request, self._transcribe_part)
+
+    def _transcribe_part(self, request: TranscriptionRequest) -> str:
         if not request.audio_path.exists():
             raise TranscriptionError(f"音频缓存文件不存在: {request.audio_path}")
 

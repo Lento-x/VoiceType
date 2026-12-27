@@ -37,9 +37,6 @@ import com.voicetype.android.service.VoiceTypeEngine
 import com.voicetype.android.ui.theme.*
 import com.voicetype.android.util.AppDiagnostics
 import com.voicetype.android.util.PermissionSnapshot
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 import kotlin.math.abs
 import kotlin.math.sin
 
@@ -260,15 +257,13 @@ private fun HistoryPanel(
     cfg: VoiceTypeConfig, phase: CapsuleState, records: List<TranscriptRecord>,
     logs: List<String>, copy: (String) -> Unit,
 ) {
-    val lastClip by VoiceTypeEngine.lastClip.collectAsStateWithLifecycle()
-    val replaying by VoiceTypeEngine.replaying.collectAsStateWithLifecycle()
     var historyOpen by rememberSaveable { mutableStateOf(false) }
     var logOpen by rememberSaveable { mutableStateOf(logs.any { "异常" in it || "⚠" in it }) }
     var limit by rememberSaveable { mutableIntStateOf(5) }
     var confirmClear by remember { mutableStateOf(false) }
     var clearFailed by remember { mutableStateOf(false) }
     if (confirmClear) {
-        ConfirmDialog("清空转写备份？", "将删除这台设备上全部 ${records.size} 条转写备份，清空后无法恢复。", "清空备份",
+        ConfirmDialog("清空转写备份？", "将删除这台设备上全部 ${records.size} 条文字备份，清空后无法恢复。录音历史将保留。", "清空备份",
             dismiss = { confirmClear = false }) {
             clearFailed = !TranscriptionHistory.clear()
             if (!clearFailed) {
@@ -278,42 +273,8 @@ private fun HistoryPanel(
         }
     }
     Panel("本地记录", Glyph.History) {
-        lastClip?.let { clip ->
-            val time = remember(clip) {
-                Instant.ofEpochMilli(clip.modifiedAt).atZone(ZoneId.systemDefault())
-                    .format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
-            }
-            var confirm by remember(clip, cfg, phase) { mutableStateOf(false) }
-            var conflict by remember(clip) { mutableStateOf(false) }
-            val enabled = cfg.masterEnabled && cfg.hasApiKey() && !replaying &&
-                phase != CapsuleState.RECORDING && phase != CapsuleState.TRANSCRIBING
-            TextButton(
-                onClick = { confirm = true; conflict = false }, enabled = enabled,
-                contentPadding = PaddingValues(horizontal = 0.dp, vertical = 6.dp),
-            ) {
-                if (replaying) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                else Mark(Glyph.Refresh, Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(if (replaying) "正在重新转写…" else "重试上段录音  ·  $time")
-            }
-            if (conflict) Hint("录音或设置已更新，请确认后再重试。")
-            if (confirm && enabled) {
-                AlertDialog(
-                    onDismissRequest = { confirm = false },
-                    title = { Text("重新转写上段录音？") },
-                    text = { Text("将 $time 的录音发送给「${cfg.providerName}」，使用已保存的模型。不会附带原输入框的内容，结果只存入转写备份。") },
-                    confirmButton = {
-                        TextButton({
-                            confirm = false
-                            conflict = !VoiceTypeEngine.retryToHistory(clip, cfg)
-                            if (!conflict) historyOpen = true
-                        }) { Text("确认转写") }
-                    },
-                    dismissButton = { TextButton({ confirm = false }) { Text("取消") } },
-                )
-            }
-            Rule()
-        }
+        RecordingPanel(cfg, phase) { historyOpen = true }
+        Rule()
         FoldingRow("转写备份 · ${records.size} 条", historyOpen) { historyOpen = !historyOpen }
         if (historyOpen) {
             if (clearFailed) Text("清空失败，备份仍保留在设备上。", color = colors.error)

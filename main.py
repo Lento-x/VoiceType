@@ -18,6 +18,8 @@ from context_reader import ContextReader, ContextSnapshot
 from hotkey import HoldHotkeyListener
 from hotkey_keys import display_shortcuts
 from recorder import AudioRecorder
+from recordings import Clip, Recordings
+from recording_window import RecordingWindow
 from settings_ui import SettingsWindow
 from startup import is_autostart_enabled, set_autostart
 from transcriber import Transcriber, TranscriptionError, TranscriptionRequest, create_transcriber
@@ -109,6 +111,7 @@ class VoiceTypeApp:
         self._last_focus = 0
         self._last_wav_id: tuple[Path, int, int] | None = None
         self._pending_text = ""
+        self._history_window: RecordingWindow | None = None
         self._busy_transcribing = False
         self._shutting_down = False
         self._transcriber: Transcriber | None = None
@@ -152,7 +155,7 @@ class VoiceTypeApp:
             channels=int(audio_cfg.get("channels", 1)),
             device=audio_cfg.get("device"),
             fast_start=bool(audio_cfg.get("fast_start", True)),
-            max_duration_seconds=float(self.config.data.get("max_duration_seconds", 120)),
+            max_duration_seconds=float(self.config.data.get("max_duration_seconds", 600)),
             on_level=self.capsule.update_level,
         )
 
@@ -168,6 +171,7 @@ class VoiceTypeApp:
         )
 
         self.settings_window = SettingsWindow(
+            on_history=self._open_history,
             root=self.capsule.root,
             config_manager=self.config,
             on_saved=self._reload_config,
@@ -187,6 +191,7 @@ class VoiceTypeApp:
             on_switch_provider=lambda value: self._queue_setting_change(self._switch_provider, value),
             on_switch_mode=lambda value: self._queue_setting_change(self._switch_mode, value),
             on_retry_last=self._retry_last_transcription,
+            on_history=lambda: self.capsule.run_on_main_thread(self._open_history),
             on_open_config=self._open_config_file,
             on_reload_config=lambda: self._queue_setting_change(self._reload_config),
             on_exit=self.shutdown,
@@ -242,9 +247,41 @@ class VoiceTypeApp:
                 bool(self.config.context_config.get("enabled", True)),
             )
 
+    @property
+    def recordings(self) -> Recordings:
+        return Recordings(self.config.config_path.parent / "recordings", self.config.last_recording_path)
+
+    def _open_history(self) -> None:
+        if not self._history_window:
+            self._history_window = RecordingWindow(self.capsule.root, self)
+        self._history_window.open()
+
+    def _refresh_history(self) -> None:
+        if getattr(self, "_history_window", None) and not self._shutting_down:
+            self.capsule.run_on_main_thread(self._history_window.refresh)
+
+    def delete_recording(self, clip: Clip) -> None:
+        with self._capture_lock:
+            if self._busy_transcribing or self.recorder.is_recording:
+                raise OSError("请在录音或转写完成后再删除。")
+            self.recordings.delete(clip)
+            if self._last_wav_id == clip.identity:
+                self._last_wav_id = self._last_context_snapshot = None
+                self._last_context_text = ""
+                self._last_target = self._last_focus = 0
+            self.tray.refresh_menu()
+
+    def retry_recording(self, clip: Clip, revision: int) -> bool:
+        with self._capture_lock:
+            if (self._shutting_down or self._busy_transcribing or self.recorder.is_recording
+                    or self._destination_revision != revision or self.recordings.get(clip.path) != clip):
+                return False
+            self._start_transcription_task(clip.path, revision=revision, history_only=True)
+            return True
+
     def _has_cached_audio(self) -> bool:
         try:
-            return self.config.last_recording_path.stat().st_size > 44
+            return self.recordings.latest() is not None
         except OSError:
             return False
 
@@ -351,7 +388,7 @@ class VoiceTypeApp:
                 channels=int(audio_cfg.get("channels", 1)),
                 device=audio_cfg.get("device"),
                 fast_start=bool(audio_cfg.get("fast_start", True)),
-                max_duration_seconds=float(self.config.data.get("max_duration_seconds", 120)),
+                max_duration_seconds=float(self.config.data.get("max_duration_seconds", 600)),
             )
             self.hotkey_listener.request_prepare()
 
@@ -453,7 +490,7 @@ class VoiceTypeApp:
 
         min_dur = float(self.config.data.get("min_duration_seconds", 0.4))
         try:
-            result = self.recorder.stop(output_path=self.config.last_recording_path, min_duration_seconds=min_dur)
+            result = self.recorder.stop(output_path=self.recordings.new_path(), min_duration_seconds=min_dur)
         except Exception:
             self.recorder.abort()
             self._pending_ctx_future = None
@@ -515,13 +552,13 @@ class VoiceTypeApp:
             self._retry_cached()
 
     def _retry_cached(self) -> None:
-        if not self._has_cached_audio():
+        audio_path = self.recordings.latest()
+        if not audio_path:
             self.tray.notify("暂无可重试的录音缓存。")
             return
         if self.recorder.is_recording or self._busy_transcribing:
             self.tray.notify("当前正在录音或转写中，请稍后再试。")
             return
-        audio_path = self.config.last_recording_path
         logger.info("手动触发重试上次转写: %s", audio_path)
         with self._state_lock:
             revision = self._destination_revision
@@ -541,6 +578,7 @@ class VoiceTypeApp:
         target_hwnd: int = 0,
         target_focus: int = 0,
         revision: int | None = None,
+        history_only: bool = False,
     ) -> None:
         with self._state_lock:
             if self._busy_transcribing or self._shutting_down:
@@ -553,7 +591,7 @@ class VoiceTypeApp:
 
         worker = threading.Thread(
             target=self._transcription_worker,
-            args=(audio_path, context_text, snapshot, target_hwnd, target_focus, revision),
+            args=(audio_path, context_text, snapshot, target_hwnd, target_focus, revision, history_only),
             name="TranscribeWorker",
             daemon=True,
         )
@@ -573,8 +611,29 @@ class VoiceTypeApp:
         target_hwnd: int = 0,
         target_focus: int = 0,
         revision: int | None = None,
+        history_only: bool = False,
     ) -> None:
+        def store(state: str, message: str = "", text: str = "") -> bool:
+            try:
+                self.recordings.update(audio_path, state, text=text, message=message)
+                self._refresh_history()
+                return True
+            except OSError as error:
+                logger.warning("录音历史状态写入失败 (%s)", type(error).__name__)
+                return False
+
+        def progress(index: int, total: int) -> None:
+            if self._shutting_down or (revision is not None and revision != self._destination_revision):
+                raise TranscriptionError("供应商已更改，分段上传已停止。请确认后重新转写。")
+            self.capsule.show_transcribing("正在转写", sub_text=f"{index}/{total}")
+
+        completed = False
+        prompt_clip = None
         try:
+            if self._shutting_down:
+                return
+            if not store("pending"):
+                raise TranscriptionError("无法写入录音记录，请检查可用空间后重试。")
             with self._state_lock:
                 if revision is not None and revision != self._destination_revision:
                     raise TranscriptionError("录音期间更换了供应商或账号，尚未上传录音。请确认托盘中的当前供应商。")
@@ -583,6 +642,7 @@ class VoiceTypeApp:
             ctx_cfg = self.config.context_config
             req = TranscriptionRequest(
                 audio_path=audio_path,
+                progress=progress,
                 mode=self.config.mode,
                 system_prompt=str(self.config.data.get("system_prompt", "")),
                 verbatim_prompt=str(self.config.data.get("verbatim_prompt", "")),
@@ -594,12 +654,34 @@ class VoiceTypeApp:
             if self._shutting_down:
                 return
 
-            if not text:
+            if not text or not text.strip():
                 logger.info("转写结果为空（可能是纯静音片段）")
-                self.capsule.hide()
+                store("empty", "未识别出文字，请试听录音并检查麦克风。")
+                self.capsule.show_error("未识别出文字")
+                self.tray.notify("未识别出文字，已保留原音。可从录音历史试听或重试。")
                 return
 
+            completed = True
+            saved = store("pending" if history_only else "success", text=text)
+            if not saved:
+                self.tray.notify("历史记录未能写入，请检查可用空间。可从托盘复制本次转写。")
+                with self._state_lock:
+                    self._pending_text = text
             logger.info("转写成功 (%d 字符, ctx=%d字)", len(text), len(req.context_text))
+            if history_only:
+                try:
+                    set_clipboard_text(text, bool(self.config.data.get("exclude_from_clipboard_history", True)))
+                except Exception:
+                    store("pending", "转写已完成，复制失败。请点「复制文字」。", text)
+                    with self._state_lock:
+                        self._pending_text = text
+                    self.capsule.show_error("剪贴板不可用")
+                    self.tray.notify("转写已完成，复制失败。请从录音历史或托盘复制，原音已保留。")
+                    return
+                if store("success", text=text):
+                    prompt_clip = self.recordings.get(audio_path)
+                self.capsule.show_success("已复制")
+                return
             try:
                 same_field = self.context_reader.matches_capture(target_hwnd, snapshot)
             except Exception as exc:
@@ -638,13 +720,20 @@ class VoiceTypeApp:
             self.capsule.show_success("已上屏", auto_hide_ms=650)
 
         except TranscriptionError as exc:
+            if not completed:
+                store("failed", str(exc))
             if self._shutting_down:
                 return
             logger.error("语音转写失败: %s", exc)
             self.sound.play_error()
-            self.capsule.show_error("转写失败")
-            self.tray.notify(f"转写失败（音频已保留，可在托盘菜单重试）：\n{exc}")
+            reason = next((hint for hint in ("余额不足", "密钥无效", "访问被拒绝", "请求超时", "上传超时",
+                                                "服务繁忙", "请求过于频繁", "服务处理超时") if hint in str(exc)),
+                          "转写失败")
+            self.capsule.show_error(reason)
+            self.tray.notify(f"{exc}\n原音已保留，请从托盘的“录音历史”重试。")
         except Exception as exc:
+            if not completed:
+                store("failed", "处理异常，请检查网络、供应商设置和磁盘空间。")
             if self._shutting_down:
                 return
             logger.error("转写或自动粘贴阶段发生未预期异常 (%s)", type(exc).__name__)
@@ -656,6 +745,9 @@ class VoiceTypeApp:
                 self._busy_transcribing = False
             if not self._shutting_down:
                 self.tray.set_state("idle")
+                self._refresh_history()
+                if prompt_clip and prompt_clip.state == "success" and self._history_window:
+                    self.capsule.run_on_main_thread(lambda: self._history_window.ask_delete(prompt_clip))
 
     # ---- 启动与优雅退出 ----
 

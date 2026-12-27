@@ -2,4 +2,5 @@
     <string name="app_name">VoiceType</string>
     <string name="accessibility_service_label">VoiceType 输入框感知服务</string>
     <string name="accessibility_service_description">检测输入焦点并在光标处粘贴语音转写。开启上下文纠错后，开始录音时会读取当前窗口的相关文本，随录音交给所选转写服务。可在 VoiceType 设置中关闭。只需开启服务，建议关闭系统快捷方式，避免误关无障碍。</string>
+    <string name="transcription_progress">转写中 · %1$d/%2$d</string>
 </resources>

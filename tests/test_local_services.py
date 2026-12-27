@@ -104,6 +104,24 @@ class LocalServiceTest(unittest.TestCase):
             else:
                 self.assertEqual("Bearer " + TOKEN, headers["Authorization"])
 
+    def test_long_audio_posts_in_order_and_polishes_merged_text_once(self):
+        pcm = bytes(4_122_240)
+        with wave.open(str(self.request.audio_path), "wb") as audio:
+            audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            audio.writeframes(pcm)
+        deep = DeepSeekTranscriber(TOKEN, self.root, polish_min_chars=0)
+        self.assertEqual("成稿。", deep.transcribe(self.request))
+        posts = self.server.received
+        self.assertEqual([item[1] for item in posts], ["/v1/tools/asr", "/v1/tools/asr", "/v1/chat/completions"])
+        restored = bytearray()
+        for _, _, _, payload in posts[:2]:
+            start = payload.index(b"RIFF")
+            size = int.from_bytes(payload[start+40:start+44], "little")
+            self.assertTrue(0 < size <= 110*32000)
+            restored.extend(payload[start+44:start+44+size])
+        self.assertEqual(restored, pcm)
+        self.assertIn("听写。听写。", json.loads(posts[-1][3])["messages"][-1]["content"])
+
     def test_audio_posts_and_actual_sdk_calls(self):
         deep = DeepSeekTranscriber(TOKEN, self.root, polish_min_chars=0)
         self.assertEqual("成稿。", deep.transcribe(self.request))

@@ -761,6 +761,12 @@ class FloatingOverlayManager(
         waveformView?.setAudioLevel(level)
     }
 
+    fun updateTranscriptionProgress(index: Int, total: Int) {
+        runOnMainImmediate {
+            if (state == CapsuleState.TRANSCRIBING) titleView?.text = appContext.getString(com.voicetype.android.R.string.transcription_progress, index, total)
+        }
+    }
+
     fun showTranscribing(hasContext: Boolean) {
         runOnMainImmediate {
             val (hostCtx, winType) = resolveHostWindow() ?: return@runOnMainImmediate

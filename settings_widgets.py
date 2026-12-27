@@ -71,6 +71,10 @@ def _icon(name: str, color: str, size: int) -> Image.Image:
         draw.rounded_rectangle((0, 0, size * 4 - 1, size * 4 - 1), round(7 * scale), fill=MINT)
         for x, h in zip((6, 9, 12, 15, 18), (2, 4.7, 7, 4.7, 2)):
             path(x, 12 - h, x, 12 + h)
+    elif name == "history":
+        draw.arc(tuple(round(v * scale) for v in (3, 3, 21, 21)), 208, 530, fill=color, width=stroke)
+        path(3, 4, 3, 9, 8, 9)
+        path(12, 7, 12, 12, 16, 14)
     elif name == "wave":
         for x, h in zip((4, 8, 12, 16, 20), (3, 7, 10, 6, 3)):
             path(x, 12 - h, x, 12 + h)

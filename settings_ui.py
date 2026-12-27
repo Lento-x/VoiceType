@@ -92,6 +92,7 @@ class SettingsWindow:
         catalog_loader: Callable | None = fetch_catalog,
         on_preview_sound: Callable[[float], None] | None = None,
         hotkey_listener=None,
+        on_history: Callable[[], None] | None = None,
     ) -> None:
         self._root = root
         self._config = config_manager
@@ -101,6 +102,7 @@ class SettingsWindow:
         self._icon_image_factory = icon_image_factory
         self._catalog_loader = catalog_loader
         self._hotkey_listener = hotkey_listener
+        self._on_history = on_history
         self._shortcut_dialog: ShortcutDialog | None = None
 
         self._win: tk.Toplevel | None = None
@@ -305,12 +307,15 @@ class SettingsWindow:
             item = Control(side, dp, name, lambda k=key: self._select_page(k), "nav", height=50, glyph=key)
             item.pack(fill="x", padx=dp(12), pady=dp(2))
             self._nav_buttons[key] = item
+        if self._on_history:
+            history = Control(side, dp, "录音历史", self._on_history, "nav", height=50, glyph="history")
+            history.pack(fill="x", padx=dp(12), pady=dp(2))
         guide = tk.Frame(side, bg=SIDE)
-        # 小屏或高缩放时，优先保证五个导航项可见，不截断底部提示。
+        # 小屏或高缩放时优先保留所有导航项。
         def fit_guide(event):
             available = event.height - sum(
                 widget.winfo_reqheight() + dp(4) for widget in self._nav_buttons.values()
-            ) - brand.winfo_reqheight() - dp(55)
+            ) - brand.winfo_reqheight() - dp(55) - (dp(54) if self._on_history else 0)
             if available >= guide.winfo_reqheight() + dp(48):
                 if not guide.winfo_manager():
                     guide.pack(side="bottom", fill="x", padx=dp(22), pady=dp(24))
@@ -406,7 +411,7 @@ class SettingsWindow:
 
         # 录音、剪贴板与外观
         self._min_dur_var = tk.StringVar(self._win, value=str(data.get("min_duration_seconds", 0.4)))
-        self._max_dur_var = tk.StringVar(self._win, value=str(data.get("max_duration_seconds", 120)))
+        self._max_dur_var = tk.StringVar(self._win, value=str(data.get("max_duration_seconds", 600)))
         self._restore_delay_var = tk.StringVar(self._win, value=str(data.get("clipboard_restore_delay", 0.3)))
         self._exclude_history_var = tk.BooleanVar(self._win, value=bool(data.get("exclude_from_clipboard_history", True)))
 
@@ -789,14 +794,15 @@ class SettingsWindow:
         self._toggle(panel, "拦截所选侧键的后退或前进功能", self._suppress_mouse_var,
                      "未设置时不监听鼠标。若已用 XMBC 把侧键映射为键盘快捷键，请勿重复绑定。",
                      availability=(self._mouse_hotkey_var, lambda: self._mouse_hotkey_var.get() != MOUSE_LABELS[""]))
-        audio = self._panel(parent, "录音")
+        audio = self._panel(parent, "录音", "原音和转写保存在本机。成功记录保留最近 50 条，失败录音请手动删除。",
+                            action=("录音历史", self._on_history) if self._on_history else None)
         self._toggle(audio, "登录 Windows 时启动", self._autostart_var)
         self._field(audio, "麦克风", self._device_var, choices=[d[0] for d in self._device_choices])
         self._toggle(audio, "快速开麦", self._fast_start_var,
                      "预先准备麦克风，按下快捷键才开始采音。若耳机切换异常，可关闭。")
         self._field(audio, "最短时长（秒）", self._min_dur_var)
         self._field(audio, "最长时长（秒）", self._max_dur_var,
-                    hint="短于最短时长的误触会丢弃，达到最长时长时会自动结束并转写。")
+                    hint="到达上限自动结束。长录音按停顿分段上传，每段最多 110 秒，合并后一次上屏。")
         paste = self._panel(parent, "自动粘贴")
         self._field(paste, "恢复延迟（秒）", self._restore_delay_var,
                     hint="粘贴后恢复原剪贴板内容。目标软件响应较慢时可适当增加延迟。")

@@ -7,6 +7,7 @@ import logging
 import requests
 from openai import DefaultHttpxClient, OpenAI
 
+from .segments import transcribe_in_parts
 from .base import (
     Transcriber,
     TranscriptionError,
@@ -80,7 +81,7 @@ class DeepSeekTranscriber(Transcriber):
             logger.info("调用 DeepSeek ASR")
             with request.audio_path.open("rb") as audio_file:
                 files = {
-                    "file": (request.audio_path.name, audio_file, mime_type),
+                    "file": ("recording.wav", audio_file, mime_type),
                 }
                 response = self._get_http_session().post(
                     url,
@@ -133,6 +134,8 @@ class DeepSeekTranscriber(Transcriber):
                 stream=False,
             )
             choices = getattr(completion, "choices", None) or []
+            if choices and getattr(choices[0], "finish_reason", None) == "length":
+                return raw_text
             polished = clean_transcript_text(choices[0].message.content) if choices else ""
             return polished or raw_text
         except Exception as exc:
@@ -143,7 +146,7 @@ class DeepSeekTranscriber(Transcriber):
         if not request.audio_path.exists():
             raise TranscriptionError(f"音频缓存文件不存在: {request.audio_path}")
 
-        raw_text = self._call_asr(request)
+        raw_text = transcribe_in_parts(request, self._call_asr)
         if not raw_text:
             return ""
 

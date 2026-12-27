@@ -1002,6 +1002,7 @@ class TrayManager:
         has_pending_text: Callable[[], bool] | None = None,
         on_copy_pending: Callable[[], None] | None = None,
         get_provider_labels: Callable[[], dict[str, str]] | None = None,
+        on_history: Callable[[], None] | None = None,
     ) -> None:
         self._get_provider = get_provider
         self._get_provider_labels = get_provider_labels or (lambda: PROVIDER_LABELS)
@@ -1012,6 +1013,7 @@ class TrayManager:
         self._on_switch_provider = on_switch_provider
         self._on_switch_mode = on_switch_mode
         self._on_retry_last = on_retry_last
+        self._on_history = on_history
         self._on_open_config = on_open_config
         self._on_reload_config = on_reload_config
         self._on_exit = on_exit
@@ -1093,6 +1095,8 @@ class TrayManager:
             ),
             pystray.Menu.SEPARATOR,
         ]
+        if self._on_history:
+            items.insert(3, pystray.MenuItem("录音历史…", lambda _icon, _item: self._on_history()))
         if self._has_pending_text and self._on_copy_pending:
             items.append(pystray.MenuItem(
                 "复制未上屏的转写",

@@ -28,8 +28,10 @@ suppress_mouse_hotkey: true
 # 防误触最短按住时长（秒）：小于此值视为误触，直接丢弃且不请求 API
 min_duration_seconds: 0.4
 
-# 单次最大录音时长（秒）：到达上限后自动停止并转写（DeepSeek ASR 上限为 120 秒）
-max_duration_seconds: 120
+# 达到上限后自动停止。长录音会按停顿分段上传，合并后一次性输入。
+max_duration_seconds: 600
+# 已应用长录音默认值，保留此标记便可自行设回 120 秒。
+recording_defaults_version: 2
 
 # 模拟 Ctrl+V 粘贴后恢复原剪贴板内容的延迟时间（秒）
 clipboard_restore_delay: 0.3
@@ -38,7 +40,7 @@ clipboard_restore_delay: 0.3
 # 需要在 Windows 中开启剪贴板历史记录，转写内容不请求跨设备同步。
 exclude_from_clipboard_history: true
 
-# 本地临时录音缓存目录（相对于程序所在目录），用于断网/报错后通过托盘菜单重试
+# 仅用于读取旧版最后一条缓存。新录音独立保存在配置文件旁的 recordings 目录。
 temp_dir: temp
 
 # 录音参数（16kHz 单声道 16-bit PCM WAV，通用兼容三家后端且体积小）

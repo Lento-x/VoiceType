@@ -30,6 +30,7 @@ data class TranscriptionRequest(
     val customVocabulary: List<String> = emptyList(),
     val contextText: String = "",
     val alwaysPolishWithContext: Boolean = true,
+    val progress: ((Int, Int) -> Unit)? = null,
 )
 
 interface Transcriber {
@@ -170,7 +171,7 @@ class DeepSeekTranscriber(
         if (apiKey.isBlank()) throw TranscriptionException("未填写 DeepSeek API Key，请先在设置中配置")
         if (!request.audioFile.exists()) throw TranscriptionException("录音文件不存在")
 
-        val rawText = callAsr(request.audioFile)
+        val rawText = transcribeInParts(request, ::callAsr)
         if (rawText.isEmpty()) return ""
 
         val hasContext = request.contextText.isNotBlank()
@@ -184,7 +185,7 @@ class DeepSeekTranscriber(
     private fun callAsr(file: File): String {
         val multipart = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
-            .addFormDataPart("file", file.name, file.asRequestBody(WAV_MEDIA_TYPE))
+            .addFormDataPart("file", "recording.wav", file.asRequestBody(WAV_MEDIA_TYPE))
             .build()
 
         val httpReq = Request.Builder()
@@ -196,7 +197,7 @@ class DeepSeekTranscriber(
         httpClient.newCall(httpReq).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw TranscriptionException("DeepSeek ASR 失败 (HTTP ${resp.code})")
+                throw httpError("DeepSeek ASR", resp.code)
             }
             val json = parseResponse(body, "DeepSeek ASR")
             val text = json.opt("text") as? String ?: throw TranscriptionException("DeepSeek ASR 缺少转写文本")
@@ -249,6 +250,7 @@ class DeepSeekTranscriber(
                 if (!resp.isSuccessful) return rawText
                 val body = resp.body?.string().orEmpty()
                 val json = JSONObject(body)
+                if (json.optJSONArray("choices")?.optJSONObject(0)?.optString("finish_reason") == "length") return rawText
                 PromptBuilder.cleanOutput(json.choiceText()).ifEmpty { rawText }
             }
         } catch (e: CancellationException) {
@@ -271,7 +273,10 @@ class BailianTranscriber(
     override val provider: ProviderType = ProviderType.BAILIAN
     private val rawBaseUrl = baseUrl.ifBlank { "https://dashscope.aliyuncs.com/compatible-mode/v1" }.trimEnd('/')
 
-    override fun transcribe(request: TranscriptionRequest): String {
+    override fun transcribe(request: TranscriptionRequest): String =
+        transcribeInParts(request) { transcribePart(request.copy(audioFile = it)) }
+
+    private fun transcribePart(request: TranscriptionRequest): String {
         if (apiKey.isBlank()) throw TranscriptionException("未填写阿里云百炼 API Key，请先在设置中配置")
         if (!request.audioFile.exists()) throw TranscriptionException("录音文件不存在")
 
@@ -355,7 +360,7 @@ class BailianTranscriber(
                 return ""
             }
             if (!resp.isSuccessful) {
-                throw TranscriptionException("阿里云百炼失败 (HTTP ${resp.code})")
+                throw httpError("阿里云百炼", resp.code)
             }
             val json = parseResponse(body, "百炼")
             if (!json.isNull("code") && json.optString("code").isNotBlank()) {
@@ -410,7 +415,7 @@ class BailianTranscriber(
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 if (resp.code == 400 && body.contains("ASR_RESPONSE_HAVE_NO_WORDS")) return ""
-                throw TranscriptionException("阿里云百炼失败 (HTTP ${resp.code})")
+                throw httpError("阿里云百炼", resp.code)
             }
             val json = parseResponse(body, "百炼")
             if (json.textValue("code") == "ASR_RESPONSE_HAVE_NO_WORDS" ||
@@ -471,7 +476,10 @@ class GeminiTranscriber(
 ) : Transcriber {
     override val provider: ProviderType = ProviderType.GEMINI
 
-    override fun transcribe(request: TranscriptionRequest): String {
+    override fun transcribe(request: TranscriptionRequest): String =
+        transcribeInParts(request) { transcribePart(request.copy(audioFile = it)) }
+
+    private fun transcribePart(request: TranscriptionRequest): String {
         if (apiKey.isBlank()) throw TranscriptionException("未填写 Google Gemini API Key，请先在设置中配置")
         if (!request.audioFile.exists()) throw TranscriptionException("录音文件不存在")
 
@@ -492,7 +500,7 @@ class GeminiTranscriber(
         httpClient.newCall(httpReq).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw TranscriptionException("Gemini 请求失败 (HTTP ${resp.code})")
+                throw httpError("Gemini", resp.code)
             }
             return PromptBuilder.cleanOutput(extractInteractionText(parseResponse(body, "Gemini")))
         }

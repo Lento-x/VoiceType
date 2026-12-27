@@ -152,7 +152,8 @@ def verify(apk: Path, variant: str = "debug") -> None:
         for marker in ("HomeScreenKt", "DetailRow", "VoiceTypeAccessibilityService", "VoiceTypeEngine", "VoiceTypeDrafts",
                        "VoiceRecordingService", "VoiceTypeNotificationKeepAliveService", "AccessibilityAutoHealer",
                        "setEditingApiKey", "inferInput", "ModelCatalog", "ModelDiscovery",
-                       "CustomProvider", "CompatibleTranscriber", "ModelPickerKt"):
+                       "CustomProvider", "CompatibleTranscriber", "ModelPickerKt", "RecordingLibrary",
+                       "RecordingPanelKt", "RecordedPcm", "AudioSegmentsKt", "CompletedRecordingDialog"):
             if not any(marker.encode() in dex for dex in project_files):
                 raise SystemExit(f"Missing application class {marker}")
         if any(marker in dex for dex in project_files for marker in (b"SIMULATION-NO-KEY", b"127.0.0.1:39090")):

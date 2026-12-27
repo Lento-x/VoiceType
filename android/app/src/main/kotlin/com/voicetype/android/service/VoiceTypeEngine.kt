@@ -21,6 +21,10 @@ import androidx.core.content.ContextCompat
 import com.voicetype.android.MainActivity
 import com.voicetype.android.audio.TapPreparation
 import com.voicetype.android.audio.WavAudioRecorder
+import com.voicetype.android.data.AudioClip
+import com.voicetype.android.data.RecordingLibrary
+import com.voicetype.android.data.RecordingState
+import com.voicetype.android.transcriber.networkHint
 import com.voicetype.android.data.ProviderType
 import com.voicetype.android.data.SettingsRepository
 import com.voicetype.android.data.TranscriptionHistory
@@ -86,15 +90,20 @@ object VoiceTypeEngine {
 
     @Volatile
     private var deliveryJob: Job? = null
-    private val isTranscribing get() = deliveryJob != null
+    private var storageBusy = false
+    private val isTranscribing get() = deliveryJob != null || storageBusy
 
     private val _lastStatusNote = MutableStateFlow("")
     val lastStatusNote: StateFlow<String> = _lastStatusNote.asStateFlow()
     private val _capsuleState = MutableStateFlow(CapsuleState.HIDDEN)
     internal val capsuleState = _capsuleState.asStateFlow()
-    internal data class Clip(val modifiedAt: Long, val size: Long)
-    private val _lastClip = MutableStateFlow<Clip?>(null)
-    internal val lastClip = _lastClip.asStateFlow()
+    internal lateinit var recordings: RecordingLibrary
+        private set
+    private lateinit var libraryReady: Job
+    private var cachedClip: AudioClip? = null
+    private val _deletePrompt = MutableStateFlow<AudioClip?>(null)
+    internal val deletePrompt = _deletePrompt.asStateFlow()
+    internal fun dismissDeletePrompt(clip: AudioClip) { _deletePrompt.compareAndSet(clip, null) }
     private val _replaying = MutableStateFlow(false)
     internal val replaying = _replaying.asStateFlow()
 
@@ -130,7 +139,14 @@ object VoiceTypeEngine {
             appCtx = ctx
             AppDiagnostics.init(ctx)
             TranscriptionHistory.init(ctx)
-            _lastClip.value = clipInfo(lastRecordingFile(ctx))
+            recordings = RecordingLibrary(File(ctx.noBackupFilesDir, "recordings"))
+            libraryReady = scope.launch(Dispatchers.IO) {
+                try {
+                    recordings.initialize(File(ctx.cacheDir, "last_recording.wav"))
+                } catch (e: Exception) {
+                    AppDiagnostics.logError("recordingLibrary", e)
+                }
+            }
             com.voicetype.android.util.AccessibilityAutoHealer.registerRealtimeGuard(ctx)
             val repo = SettingsRepository.getInstance(ctx)
             settingsRepo = repo
@@ -428,22 +444,38 @@ object VoiceTypeEngine {
 
     // ---- 录音与大模型转写（完全在软件自身引擎中执行） ----
 
-    private fun lastRecordingFile(ctx: Context): File = File(ctx.cacheDir, "last_recording.wav")
-
-    private fun clipInfo(file: File): Clip? = if (file.isFile && file.length() > 44L)
-        Clip(file.lastModified(), file.length()) else null
-
-    /** Recheck the confirmed clip and destination before submitting. Never target a different input. */
-    internal fun retryToHistory(clip: Clip, confirmed: VoiceTypeConfig): Boolean {
+    /** A history retry always needs explicit confirmation and never targets the active editor. */
+    internal fun retryToHistory(clip: AudioClip, confirmed: VoiceTypeConfig): Boolean {
         val ctx = appCtx ?: return false
         val cfg = settingsRepo?.current ?: return false
         if (!cfg.masterEnabled || !cfg.hasApiKey() || editingApiKey || isTranscribing || capturing ||
-            !cfg.sameDestination(confirmed)) return false
-        val file = lastRecordingFile(ctx)
-        _lastClip.value = clipInfo(file)
-        if (_lastClip.value != clip) return false
-        transcribeAndDeliver(ctx, file, null, historyOnly = true)
+            _deletePrompt.value != null || cfg != confirmed || !cfg.sameDestination(confirmed) ||
+            clip !in recordings.clips.value || !clip.matches()) return false
+        transcribeAndDeliver(ctx, clip.file, null, historyOnly = true)
         return true
+    }
+
+    internal fun deleteRecording(clip: AudioClip, result: (Boolean) -> Unit) {
+        if (isTranscribing || capturing) {
+            result(false)
+            return
+        }
+        storageBusy = true
+        scope.launch {
+            val deleted = try {
+                withContext(Dispatchers.IO) { recordings.delete(clip) }
+            } catch (_: Exception) {
+                false
+            } finally {
+                storageBusy = false
+            }
+            if (deleted && cachedClip?.file == clip.file) {
+                cachedClip = null
+                cachedSnapshot = null
+                cachedRevision = -1L
+            }
+            result(deleted)
+        }
     }
 
     private fun prepareTap(ctx: Context) {
@@ -593,35 +625,53 @@ object VoiceTypeEngine {
             }
             captureSerial++
             contextJob?.cancel()
-            val outFile = lastRecordingFile(ctx)
-            val res = recorder.stop(outputFile = outFile, minDurationSec = 0.4)
+            val pcm = recorder.finish()
             vibrateClick(cfg.hapticFeedback)
             VoiceRecordingService.updateNotificationIfRunning(ctx)
-            if (!res.saved || res.file == null) {
+            if (pcm == null) {
                 recordingSnapshot = null
-                if (res.reason == "too_short") {
-                    if (shouldStayIdleAfterAction(cfg)) {
-                        ov.showIdleNear(lastAnchorBounds, lastImeBounds, forceFromActive = true)
-                        ensureIdleWatchdogStarted()
-                    } else {
-                        hideOverlayImmediate("录音过短且已离开输入框")
-                    }
-                } else {
-                    ov.showError("录音无效", canRetry = false) { shouldStayIdleAfterAction(cfg) }
-                }
+                if (shouldStayIdleAfterAction(cfg)) {
+                    ov.showIdleNear(lastAnchorBounds, lastImeBounds, forceFromActive = true)
+                    ensureIdleWatchdogStarted()
+                } else hideOverlayImmediate("录音过短且已离开输入框")
                 return
             }
 
-            // 仅成功替换 WAV 后更新关联的上下文。取消、误触、写盘失败均保留旧录音所属目标。
-            cachedSnapshot = recordingSnapshot
-            recordingSnapshot = null
-            _lastClip.value = clipInfo(res.file)
-            cachedRevision = recordingRevision
-            if (cachedRevision != settingsRepo?.destinationRevision) {
-                requestRetryConfirmation(ctx, cfg, ov)
-                return
+            // Once the user finishes a valid clip, persist it even if master-off cancels delivery.
+            val serial = captureSerial
+            val file = recordings.newFile()
+            storageBusy = true
+            ov.showTranscribing(hasContext = false)
+            scope.launch {
+                try {
+                    libraryReady.join()
+                    withContext(Dispatchers.IO) {
+                        pcm.save(file)
+                        recordings.refresh()
+                    }
+                } catch (e: Exception) {
+                    AppDiagnostics.logError("saveRecording", e)
+                    _lastStatusNote.value = "录音未能保存，请检查手机可用空间"
+                    if (serial == captureSerial) {
+                        recordingSnapshot = null
+                        ov.showError("录音保存失败", canRetry = false) { shouldStayIdleAfterAction(cfg) }
+                        Toast.makeText(ctx, _lastStatusNote.value, Toast.LENGTH_LONG).show()
+                    }
+                    return@launch
+                } finally {
+                    storageBusy = false
+                }
+                if (serial != captureSerial || settingsRepo?.current?.masterEnabled != true) return@launch
+                cachedClip = recordings.clips.value.firstOrNull { it.file == file }
+                cachedSnapshot = recordingSnapshot
+                recordingSnapshot = null
+                cachedRevision = recordingRevision
+                if (cachedRevision != settingsRepo?.destinationRevision) {
+                    requestRetryConfirmation(ctx, cfg, ov)
+                    return@launch
+                }
+                transcribeAndDeliver(ctx, file, cachedSnapshot)
             }
-            transcribeAndDeliver(ctx, res.file, cachedSnapshot)
         } catch (t: Throwable) {
             AppDiagnostics.logError("stopAndTranscribe", t)
             ov.showError("停止录音异常", canRetry = false) { shouldStayIdleAfterAction(cfg) }
@@ -664,9 +714,8 @@ object VoiceTypeEngine {
         val ov = overlay ?: return
         val cfg = settingsRepo?.current ?: return
         if (!cfg.masterEnabled || isTranscribing || capturing) return
-        val file = lastRecordingFile(ctx)
-        if (_lastClip.value == null || _lastClip.value != clipInfo(file)) {
-            _lastClip.value = clipInfo(file)
+        val clip = cachedClip
+        if (clip == null || !clip.matches()) {
             ov.showError("无录音缓存", canRetry = false) { shouldStayIdleAfterAction(cfg) }
             return
         }
@@ -674,7 +723,7 @@ object VoiceTypeEngine {
             requestRetryConfirmation(ctx, cfg, ov)
             return
         }
-        transcribeAndDeliver(ctx, file, cachedSnapshot)
+        transcribeAndDeliver(ctx, clip.file, cachedSnapshot)
     }
 
     private fun shouldStayIdleAfterAction(cfg: VoiceTypeConfig): Boolean {
@@ -697,15 +746,26 @@ object VoiceTypeEngine {
         val contextText = if (cfg.contextEnabled) snapshot?.formatForPrompt(cfg.contextMaxChars).orEmpty() else ""
         if (historyOnly) {
             _replaying.value = true
-            _lastStatusNote.value = "正在重新转写上段录音…"
+            _lastStatusNote.value = "正在重新转写所选录音…"
             hideOverlayImmediate("首页手动重试")
         } else ov.showTranscribing(hasContext = contextText.isNotBlank())
 
         // 对转写任务保留所有权，用户关闭总开关时取消网络、挂起中的聚焦和剪贴板操作。
+        val revision = settingsRepo?.destinationRevision
         val job = scope.launch(start = CoroutineStart.LAZY) {
+            var completed = false
+            suspend fun mark(state: RecordingState, detail: String = ""): Boolean = withContext(Dispatchers.IO) {
+                val saved = recordings.update(audioFile, state, detail)
+                if (!saved) AppDiagnostics.log("⚠ 录音状态未保存，请检查可用空间")
+                saved
+            }
             try {
+                if (!mark(RecordingState.PENDING)) {
+                    throw TranscriptionException("无法更新录音记录，请检查可用空间后重试")
+                }
+                val owner = coroutineContext[Job]
                 val text = withContext(Dispatchers.IO) {
-                    val transcriber = TranscriberFactory.create(cfg, owner = coroutineContext[Job])
+                    val transcriber = TranscriberFactory.create(cfg, owner = owner)
                     transcriber.transcribe(
                         TranscriptionRequest(
                             audioFile = audioFile,
@@ -715,6 +775,18 @@ object VoiceTypeEngine {
                             customVocabulary = cfg.customVocabulary,
                             contextText = if (cfg.contextEnabled) contextText else "",
                             alwaysPolishWithContext = cfg.alwaysPolishWithContext,
+                            progress = { index, total ->
+                                owner?.ensureActive()
+                                if (revision != settingsRepo?.destinationRevision) {
+                                    throw TranscriptionException("供应商已更改，分段上传已停止，请确认后重试")
+                                }
+                                mainHandler.post {
+                                    if (owner?.isActive == true && deliveryJob === owner) {
+                                        _lastStatusNote.value = "正在转写第 $index / $total 段"
+                                        if (!historyOnly) ov.updateTranscriptionProgress(index, total)
+                                    }
+                                }
+                            },
                         )
                     )
                 }
@@ -722,7 +794,8 @@ object VoiceTypeEngine {
                 ensureActive()
                 if (settingsRepo?.current?.masterEnabled != true) return@launch
                 if (text.isBlank()) {
-                    _lastStatusNote.value = "没有识别到文字"
+                    mark(RecordingState.EMPTY, "未识别出文字，请试听录音并检查麦克风")
+                    _lastStatusNote.value = "没有识别到文字，原音已保留"
                     if (historyOnly) return@launch
                     if (shouldStayIdleAfterAction(cfg)) {
                         ov.showIdleNear(lastAnchorBounds, lastImeBounds, forceFromActive = true)
@@ -734,12 +807,34 @@ object VoiceTypeEngine {
                 }
 
                 // 先落盘保存到本地防丢失历史记录，再纯光标插入目标框（绝不丢稿）
-                TranscriptionHistory.record(ctx, text)
+                val backedUp = withContext(Dispatchers.IO) { TranscriptionHistory.record(ctx, text) }
+                completed = true
+                ensureActive()
+                if (settingsRepo?.current?.masterEnabled != true) return@launch
                 if (historyOnly) {
-                    _lastStatusNote.value = "已存入转写备份（${text.length} 字）"
-                    Toast.makeText(ctx, _lastStatusNote.value, Toast.LENGTH_SHORT).show()
+                    val copied = copyToClipboard(ctx, text)
+                    val detail = when {
+                        !backedUp -> "文字备份未能存盘，请在关闭应用前复制"
+                        !copied -> "复制失败，请从转写备份复制"
+                        else -> ""
+                    }
+                    if (detail.isEmpty() && mark(RecordingState.SUCCESS)) {
+                        _lastStatusNote.value = "已复制到剪贴板（${text.length} 字）"
+                        _deletePrompt.value = recordings.clips.value.firstOrNull {
+                            it.file == audioFile && it.state == RecordingState.SUCCESS && it.matches()
+                        }
+                    } else {
+                        val note = detail.ifEmpty { "已复制，录音状态未能保存" }
+                        mark(RecordingState.PENDING, note)
+                        _lastStatusNote.value = "$note · 原音已保留"
+                        Toast.makeText(ctx, _lastStatusNote.value, Toast.LENGTH_LONG).show()
+                    }
                     return@launch
                 }
+                if (backedUp) mark(RecordingState.SUCCESS)
+                else mark(RecordingState.FAILED, "文字备份未存盘，请在关闭应用前复制")
+                ensureActive()
+                if (settingsRepo?.current?.masterEnabled != true) return@launch
 
                 val expectedPkg = snapshot?.packageName.orEmpty()
                 val insertResult = VoiceTypeAccessibilityService.injectTextIfPossible(text, snapshot)
@@ -770,14 +865,15 @@ object VoiceTypeEngine {
                     stay
                 }
             } catch (e: CancellationException) {
-                if (historyOnly) _lastStatusNote.value = "已取消上段录音重试"
+                if (historyOnly) _lastStatusNote.value = "已取消重新转写，原音仍保留"
                 throw e
             } catch (e: TranscriptionException) {
                 ensureActive()
                 Log.e(TAG, "转写失败: ${e.message}")
-                _lastStatusNote.value = "转写失败：${e.message}"
+                if (!completed) mark(RecordingState.FAILED, e.message.orEmpty())
+                _lastStatusNote.value = "转写失败，原音已保留 · ${e.message}"
                 AppDiagnostics.log(_lastStatusNote.value)
-                Toast.makeText(ctx, e.message, Toast.LENGTH_SHORT).show()
+                Toast.makeText(ctx, e.message, Toast.LENGTH_LONG).show()
                 if (!historyOnly) ov.showError("转写失败", canRetry = true) {
                     val stay = shouldStayIdleAfterAction(settingsRepo?.current ?: cfg)
                     if (stay) ensureIdleWatchdogStarted()
@@ -786,14 +882,12 @@ object VoiceTypeEngine {
             } catch (t: Throwable) {
                 ensureActive()
                 Log.e(TAG, "转写异常: ${t.javaClass.simpleName}")
-                _lastStatusNote.value = when (t) {
-                    is java.net.SocketTimeoutException -> "请求超时，可重试上段录音"
-                    is IllegalArgumentException -> "请检查密钥和接口地址格式"
-                    else -> "请求失败，请检查网络和接口设置"
-                }
+                val detail = if (completed) "文字输入失败，请从转写备份复制" else networkHint(t)
+                if (!completed) mark(RecordingState.FAILED, detail)
+                _lastStatusNote.value = "$detail · 原音已保留"
                 AppDiagnostics.logError("transcribeThrowable", t)
-                if (historyOnly) Toast.makeText(ctx, _lastStatusNote.value, Toast.LENGTH_SHORT).show()
-                else ov.showError("网络异常", canRetry = true) {
+                Toast.makeText(ctx, _lastStatusNote.value, Toast.LENGTH_LONG).show()
+                if (!historyOnly) ov.showError(if (completed) "请从备份复制" else "请求失败", canRetry = !completed) {
                     val stay = shouldStayIdleAfterAction(settingsRepo?.current ?: cfg)
                     if (stay) ensureIdleWatchdogStarted()
                     stay

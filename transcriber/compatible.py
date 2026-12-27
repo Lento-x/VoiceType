@@ -8,6 +8,7 @@ from typing import Any
 import requests
 
 from provider_catalog import AUDIO_MODES, normalized_base
+from .segments import transcribe_in_parts
 from .base import (Transcriber, TranscriptionError, TranscriptionRequest, build_effective_prompt,
                    clean_transcript_text, guess_audio_mime_type, provider_error)
 
@@ -66,6 +67,11 @@ class CompatibleTranscriber(Transcriber):
         return clean_transcript_text(result)
 
     def transcribe(self, request: TranscriptionRequest) -> str:
+        if not request.audio_path.is_file():
+            raise TranscriptionError("录音文件不存在，可能已移动或删除。")
+        return transcribe_in_parts(request, self._transcribe_part)
+
+    def _transcribe_part(self, request: TranscriptionRequest) -> str:
         if not self.api_key or not self.model:
             raise TranscriptionError("请填写自定义供应商的密钥和语音模型。")
         if not request.audio_path.is_file():

@@ -11,6 +11,7 @@ import requests
 from openai import DefaultHttpxClient, OpenAI
 
 from provider_catalog import bailian_routes
+from .segments import transcribe_in_parts
 from .base import (
     Transcriber,
     TranscriptionError,
@@ -155,6 +156,11 @@ class BailianTranscriber(Transcriber):
         return self.model.lower().startswith("qwen-audio")
 
     def transcribe(self, request: TranscriptionRequest) -> str:
+        if not request.audio_path.is_file():
+            raise TranscriptionError("录音文件不存在，可能已移动或删除。")
+        return transcribe_in_parts(request, self._transcribe_part)
+
+    def _transcribe_part(self, request: TranscriptionRequest) -> str:
         if not request.audio_path.exists():
             raise TranscriptionError(f"音频缓存文件不存在: {request.audio_path}")
 
